@@ -771,6 +771,8 @@ async def get_credential_quota(
                     "status_code": upstream_status,
                     "error": quota_info.get("error", "未知错误"),
                     "error_type": quota_info.get("error_type"),
+                    "validation_url": quota_info.get("validation_url", ""),
+                    "validation_url_link_text": quota_info.get("validation_url_link_text", ""),
                 }
             )
 
@@ -903,6 +905,8 @@ async def test_credential(
                 "message": f"测试失败: HTTP {status_code} - {classified['summary']}",
                 "error_summary": classified["summary"],
                 "error": classified["stored_body"],
+                "validation_url": classified.get("validation_url", ""),
+                "validation_url_link_text": classified.get("validation_url_link_text", ""),
                 "email": email,
             }
         )

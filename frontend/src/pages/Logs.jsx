@@ -14,7 +14,9 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
+import ValidationLinkBox from "../components/ValidationLinkBox";
 import api from "../api";
+import { extractValidationInfo } from "../utils/errorFormat";
 
 const LEVEL_META = {
   critical: { label: "CRITICAL", cls: "bg-red-600/20 text-red-400 border-red-600/40", icon: XCircle },
@@ -238,33 +240,44 @@ export default function Logs() {
             const key = item.id != null ? String(item.id) : `${item.ts}-${index}`;
             const isOpen = expanded.has(key);
             const lineCount = item.message.split("\n").length;
+            const validation = extractValidationInfo(item.message);
             return (
-              <button
+              <div
                 key={key}
-                type="button"
-                aria-expanded={isOpen}
-                onClick={() => toggleExpand(key)}
-                className={`card p-3 sm:p-4 w-full text-left cursor-pointer hover:border-purple-500/40 transition-colors ${isOpen ? "" : "overflow-hidden"}`}
+                className="card p-3 sm:p-4 w-full text-left hover:border-purple-500/40 transition-colors space-y-2"
               >
-                <div className="flex items-center gap-2 flex-wrap text-xs">
-                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold ${meta.cls}`}>
-                    <LevelIcon size={11} />
-                    {meta.label}
-                  </span>
-                  <span className="text-gray-500 font-mono">{item.ts}</span>
-                  <span className="text-gray-600 font-mono truncate max-w-[40%]">[{item.source}]</span>
-                </div>
-                <pre
-                  className={`mt-2 font-mono text-xs sm:text-[13px] leading-relaxed text-gray-300 whitespace-pre-wrap break-all ${
-                    isOpen ? "" : "max-h-12"
-                  }`}
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleExpand(key)}
+                  className={`w-full text-left cursor-pointer ${isOpen ? "" : "overflow-hidden"}`}
                 >
-                  {item.message}
-                </pre>
-                {!isOpen && lineCount > 2 && (
-                  <div className="mt-1 text-[11px] text-gray-600">…点击展开全部 {lineCount} 行</div>
+                  <div className="flex items-center gap-2 flex-wrap text-xs">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold ${meta.cls}`}>
+                      <LevelIcon size={11} />
+                      {meta.label}
+                    </span>
+                    <span className="text-gray-500 font-mono">{item.ts}</span>
+                    <span className="text-gray-600 font-mono truncate max-w-[40%]">[{item.source}]</span>
+                  </div>
+                  <pre
+                    className={`mt-2 font-mono text-xs sm:text-[13px] leading-relaxed text-gray-300 whitespace-pre-wrap break-all ${
+                      isOpen ? "" : "max-h-12"
+                    }`}
+                  >
+                    {item.message}
+                  </pre>
+                  {!isOpen && lineCount > 2 && (
+                    <div className="mt-1 text-[11px] text-gray-600">…点击展开全部 {lineCount} 行</div>
+                  )}
+                </button>
+                {validation.validationUrl && (
+                  <ValidationLinkBox
+                    url={validation.validationUrl}
+                    linkText={validation.validationLinkText}
+                  />
                 )}
-              </button>
+              </div>
             );
           })}
         </div>

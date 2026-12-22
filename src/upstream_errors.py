@@ -208,9 +208,33 @@ def truncate_error_body(text: str, limit: int = MAX_STORED_ERROR_LEN) -> str:
     return text[:limit] + f"\n... [truncated, total {len(text)} chars]"
 
 
+def _safe_http_url(value: Any) -> str:
+    """校验并返回合法的 http(s) URL（保留原路径与查询参数，过滤控制字符与危险协议）。"""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or _CONTROL_CHAR_RE.search(cleaned):
+        return ""
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return cleaned
+
+
 def _extract_google_rpc_info(body: str) -> Dict[str, str]:
-    """从 Google JSON 错误体提取 message / status / reason。"""
-    result = {"message": "", "status": "", "reason": ""}
+    """从 Google JSON 错误体提取 message / status / reason 及验证链接信息。"""
+    result = {
+        "message": "",
+        "status": "",
+        "reason": "",
+        "validation_url": "",
+        "validation_url_link_text": "",
+        "help_url": "",
+        "help_description": "",
+    }
     if not body:
         return result
     try:
@@ -230,9 +254,30 @@ def _extract_google_rpc_info(body: str) -> Dict[str, str]:
         details = err.get("details")
         if isinstance(details, list):
             for item in details:
-                if isinstance(item, dict) and isinstance(item.get("reason"), str):
+                if not isinstance(item, dict):
+                    continue
+                if not result["reason"] and isinstance(item.get("reason"), str):
                     result["reason"] = item["reason"].strip()
-                    break
+                metadata = item.get("metadata")
+                if not result["validation_url"] and isinstance(metadata, dict):
+                    url = _safe_http_url(metadata.get("validation_url"))
+                    if url:
+                        result["validation_url"] = url
+                        link_text = metadata.get("validation_url_link_text")
+                        if isinstance(link_text, str):
+                            result["validation_url_link_text"] = link_text.strip()
+                links = item.get("links")
+                if not result["help_url"] and isinstance(links, list):
+                    for link in links:
+                        if not isinstance(link, dict):
+                            continue
+                        url = _safe_http_url(link.get("url"))
+                        if url:
+                            result["help_url"] = url
+                            desc = link.get("description")
+                            if isinstance(desc, str):
+                                result["help_description"] = desc.strip()
+                            break
     elif isinstance(err, str):
         result["message"] = err.strip()
         desc = payload.get("error_description")
@@ -334,15 +379,35 @@ def classify_upstream_error(
 
     if status_code == 403:
         if "VALIDATION_REQUIRED" in upper_blob:
+            validation_url = rpc["validation_url"] or rpc["help_url"]
+            validation_url_link_text = (
+                rpc["validation_url_link_text"]
+                if rpc["validation_url"]
+                else rpc["help_description"]
+            )
+            base_summary = message or "账号需要完成 Google 安全验证 (VALIDATION_REQUIRED)"
+            summary = (
+                f"{base_summary}\n验证链接: {validation_url}"
+                if validation_url
+                else base_summary
+            )
+            if validation_url:
+                stored_val_body = body if len(body) <= MAX_STORED_ERROR_LEN else summary
+                log_val_body = f"{base_summary} | 验证链接: {validation_url}"
+            else:
+                stored_val_body = stored_body
+                log_val_body = truncate_error_body(body, MAX_LOG_ERROR_LEN)
             return {
                 "category": "validation_required",
                 "is_html": False,
                 "reason": reason or "VALIDATION_REQUIRED",
-                "summary": message or "账号需要完成 Google 安全验证 (VALIDATION_REQUIRED)",
+                "summary": summary,
+                "validation_url": validation_url,
+                "validation_url_link_text": validation_url_link_text,
                 "allow_auto_ban": False,
                 "retry_after_seconds": retry_after,
-                "stored_body": stored_body,
-                "log_body": truncate_error_body(body, MAX_LOG_ERROR_LEN),
+                "stored_body": stored_val_body,
+                "log_body": log_val_body,
             }
         if "UNSUPPORTED_LOCATION" in upper_blob or "LOCATION_NOT_ELIGIBLE" in upper_blob:
             return {

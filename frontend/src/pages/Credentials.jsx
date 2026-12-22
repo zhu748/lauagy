@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
+import ValidationLinkBox from "../components/ValidationLinkBox";
 import api from "../api";
 import { formatErrorDisplay } from "../utils/errorFormat";
 
@@ -92,22 +93,27 @@ export default function Credentials() {
     fetchCreds();
   }, [fetchCreds]);
 
-  const showMessage = useCallback((type, text, title, rawDetail = "") => {
-    setMessage({
-      type,
-      text,
-      rawDetail,
-      title:
-        title ||
-        (type === "success"
-          ? "操作成功"
-          : type === "error"
-            ? "操作失败"
-            : type === "warning"
-              ? "警告"
-              : "提示"),
-    });
-  }, []);
+  const showMessage = useCallback(
+    (type, text, title, rawDetail = "", validationUrl = "", validationLinkText = "") => {
+      setMessage({
+        type,
+        text,
+        rawDetail,
+        validationUrl,
+        validationLinkText,
+        title:
+          title ||
+          (type === "success"
+            ? "操作成功"
+            : type === "error"
+              ? "操作失败"
+              : type === "warning"
+                ? "警告"
+                : "提示"),
+      });
+    },
+    []
+  );
 
   const setBusy = (email, busy) => {
     setBusyFiles((prev) => {
@@ -177,17 +183,29 @@ export default function Credentials() {
           `检验成功: ${email}`
         );
       } else {
-        showMessage("error", res.data.message || res.data.error || "检验失败", `检验失败: ${email}`);
+        const raw = res.data.error || res.data.message || "检验失败";
+        const formatted = formatErrorDisplay(raw);
+        showMessage(
+          "error",
+          formatted.summary,
+          `检验失败: ${email}`,
+          formatted.isHtml ? formatted.raw : "",
+          res.data.validation_url || formatted.validationUrl,
+          res.data.validation_url_link_text || formatted.validationLinkText
+        );
       }
       fetchCreds();
     } catch (err) {
-      const raw = err.response?.data?.detail || err.response?.data?.error || err.response?.data?.message || "检验失败";
+      const data = err.response?.data || {};
+      const raw = data.detail || data.error || data.message || "检验失败";
       const formatted = formatErrorDisplay(raw);
       showMessage(
         "error",
         formatted.summary,
         `检验失败: ${email}`,
-        formatted.isHtml ? formatted.raw : ""
+        formatted.isHtml ? formatted.raw : "",
+        data.validation_url || formatted.validationUrl,
+        data.validation_url_link_text || formatted.validationLinkText
       );
     } finally {
       setBusy(email, false);
@@ -218,11 +236,16 @@ export default function Credentials() {
       const status = err.response?.status;
       const upstreamError = data.error || data.detail || data.message || "测试失败";
       const formatted = formatErrorDisplay(upstreamError);
+      const validationUrl = data.validation_url || formatted.validationUrl || "";
+      const validationLinkText =
+        data.validation_url_link_text || formatted.validationLinkText || "";
       showMessage(
         status === 429 ? "warning" : "error",
         `HTTP ${status ?? "?"}\n${formatted.summary}`,
         `测试失败: ${email}`,
-        formatted.isHtml ? formatted.raw : ""
+        formatted.isHtml ? formatted.raw : "",
+        validationUrl,
+        validationLinkText
       );
       fetchCreds();
     } finally {
@@ -240,14 +263,28 @@ export default function Credentials() {
         setQuotaCache((prev) => ({ ...prev, [email]: aggregated }));
       } else {
         const formatted = formatErrorDisplay(res.data.error || "获取额度失败");
-        setQuotaCache((prev) => ({ ...prev, [email]: { error: formatted.summary } }));
+        setQuotaCache((prev) => ({
+          ...prev,
+          [email]: {
+            error: formatted.summary,
+            validationUrl: res.data.validation_url || formatted.validationUrl,
+            validationLinkText:
+              res.data.validation_url_link_text || formatted.validationLinkText,
+          },
+        }));
       }
     } catch (err) {
-      const raw = err.response?.data?.detail || err.response?.data?.error || "获取额度失败";
+      const data = err.response?.data || {};
+      const raw = data.detail || data.error || "获取额度失败";
       const formatted = formatErrorDisplay(raw);
       setQuotaCache((prev) => ({
         ...prev,
-        [email]: { error: formatted.summary },
+        [email]: {
+          error: formatted.summary,
+          validationUrl: data.validation_url || formatted.validationUrl,
+          validationLinkText:
+            data.validation_url_link_text || formatted.validationLinkText,
+        },
       }));
     } finally {
       setQuotaLoading(email, false);
@@ -409,12 +446,18 @@ export default function Credentials() {
       {message && (
         <Modal
           type={message.type}
-          size={message.rawDetail ? "lg" : "md"}
+          size={message.rawDetail || message.validationUrl ? "lg" : "md"}
           title={message.title}
           onClose={() => setMessage(null)}
         >
           <div className="space-y-3">
             <div className="whitespace-pre-wrap break-words">{message.text}</div>
+            {message.validationUrl && (
+              <ValidationLinkBox
+                url={message.validationUrl}
+                linkText={message.validationLinkText}
+              />
+            )}
             {message.rawDetail && (
               <details className="text-xs">
                 <summary className="cursor-pointer text-gray-400 hover:text-gray-200">
@@ -761,6 +804,7 @@ export default function Credentials() {
       {quotaModal && (
         <Modal
           type="info"
+          size={quotaCache[quotaModal.email]?.validationUrl ? "lg" : "md"}
           title={`额度信息 - ${quotaModal.email}`}
           onClose={() => setQuotaModal(null)}
         >
@@ -770,7 +814,17 @@ export default function Credentials() {
               加载额度中...
             </div>
           ) : quotaCache[quotaModal.email]?.error ? (
-            <div className="text-center py-4 text-red-400 break-words">{quotaCache[quotaModal.email].error}</div>
+            <div className="space-y-3 py-2">
+              <div className="text-center text-red-400 break-words whitespace-pre-wrap">
+                {quotaCache[quotaModal.email].error}
+              </div>
+              {quotaCache[quotaModal.email].validationUrl && (
+                <ValidationLinkBox
+                  url={quotaCache[quotaModal.email].validationUrl}
+                  linkText={quotaCache[quotaModal.email].validationLinkText}
+                />
+              )}
+            </div>
           ) : quotaCache[quotaModal.email] ? (
             <div className="space-y-3">
               {quotaCache[quotaModal.email].claude?.count > 0 && (
@@ -874,9 +928,15 @@ export default function Credentials() {
                     {Object.entries(errorModal.error_messages).map(([key, val]) => {
                       const formatted = formatErrorDisplay(val);
                       return (
-                        <div key={key} className="bg-dark-800 border border-dark-600 rounded-lg p-3 text-xs space-y-1.5">
+                        <div key={key} className="bg-dark-800 border border-dark-600 rounded-lg p-3 text-xs space-y-2">
                           <div className="text-gray-400 font-mono">{key}</div>
                           <div className="text-red-300 whitespace-pre-wrap break-words">{formatted.summary}</div>
+                          {formatted.validationUrl && (
+                            <ValidationLinkBox
+                              url={formatted.validationUrl}
+                              linkText={formatted.validationLinkText}
+                            />
+                          )}
                           {formatted.isHtml && (
                             <details>
                               <summary className="cursor-pointer text-gray-400 hover:text-gray-200">查看原始 HTML 响应</summary>

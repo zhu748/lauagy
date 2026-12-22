@@ -1238,6 +1238,8 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                 "status_code": response.status_code,
                 "error_type": classified["category"],
                 "error": f"API返回错误 ({response.status_code}): {classified['summary']}",
+                "validation_url": classified.get("validation_url", ""),
+                "validation_url_link_text": classified.get("validation_url_link_text", ""),
             }
 
         data = response.json()

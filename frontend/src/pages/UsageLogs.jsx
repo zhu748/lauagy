@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
+import ValidationLinkBox from "../components/ValidationLinkBox";
 import api from "../api";
 import { formatErrorDisplay } from "../utils/errorFormat";
 
@@ -501,6 +502,13 @@ export default function UsageLogs() {
                     <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 text-xs text-red-300 break-words whitespace-pre-wrap">
                       {formatted.summary}
                     </div>
+                    {formatted.validationUrl && (
+                      <ValidationLinkBox
+                        className="mt-2"
+                        url={formatted.validationUrl}
+                        linkText={formatted.validationLinkText}
+                      />
+                    )}
                     {formatted.isHtml && (
                       <details className="mt-1.5 text-xs">
                         <summary className="cursor-pointer text-gray-400 hover:text-gray-200">查看原始 HTML 响应</summary>
@@ -617,8 +625,14 @@ export default function UsageLogs() {
               {detailBody.response_body && (() => {
                 const formatted = formatErrorDisplay(detailBody.response_body);
                 return (
-                  <div>
-                    <div className="text-gray-400 mb-1">上游响应</div>
+                  <div className="space-y-2">
+                    <div className="text-gray-400">上游响应</div>
+                    {formatted.validationUrl && (
+                      <ValidationLinkBox
+                        url={formatted.validationUrl}
+                        linkText={formatted.validationLinkText}
+                      />
+                    )}
                     <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200 whitespace-pre-wrap break-words">
                       {formatted.isHtml ? formatted.summary : formatMaybeJson(detailBody.response_body, showFullBody)}
                     </pre>
@@ -633,14 +647,23 @@ export default function UsageLogs() {
                   </div>
                 );
               })()}
-              {detailBody.error_message && (
-                <div>
-                  <div className="text-gray-400 mb-1">错误摘要</div>
-                  <pre className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 overflow-x-auto text-red-300 whitespace-pre-wrap break-words">
-                    {formatErrorDisplay(detailBody.error_message).summary}
-                  </pre>
-                </div>
-              )}
+              {detailBody.error_message && (() => {
+                const formatted = formatErrorDisplay(detailBody.error_message);
+                return (
+                  <div className="space-y-2">
+                    <div className="text-gray-400">错误摘要</div>
+                    <pre className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 overflow-x-auto text-red-300 whitespace-pre-wrap break-words">
+                      {formatted.summary}
+                    </pre>
+                    {formatted.validationUrl && (
+                      <ValidationLinkBox
+                        url={formatted.validationUrl}
+                        linkText={formatted.validationLinkText}
+                      />
+                    )}
+                  </div>
+                );
+              })()}
             </div>
               </>
             )}

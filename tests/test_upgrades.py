@@ -48,6 +48,82 @@ class TestUpstreamErrors:
         r1 = upstream_errors.classify_upstream_error(403, vr, {"content-type": "application/json"})
         assert r1["category"] == "validation_required"
         assert r1["allow_auto_ban"] is False
+        assert r1["validation_url"] == ""
+
+        long_token = "A" * 1500
+        verify_url = f"https://accounts.google.com/v3/signin/continue?plt={long_token}&continue=https://example.com"
+        vr_with_url = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {
+                        "validation_url_link_text": "Verify your account",
+                        "validation_url": verify_url,
+                    },
+                }],
+            }
+        })
+        r_url = upstream_errors.classify_upstream_error(403, vr_with_url, {"content-type": "application/json"})
+        assert r_url["category"] == "validation_required"
+        assert r_url["validation_url"] == verify_url
+        assert r_url["validation_url_link_text"] == "Verify your account"
+        assert verify_url in r_url["summary"]
+        assert verify_url in r_url["log_body"]
+        assert verify_url in r_url["stored_body"]
+        assert "truncated" not in r_url["log_body"]
+
+        # 超长响应体 (>MAX_STORED_ERROR_LEN) 下仍保留完整验证链接
+        vr_huge = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "metadata": {"validation_url": verify_url},
+                    },
+                    {"@type": "type.googleapis.com/google.rpc.DebugInfo", "detail": "x" * 1500},
+                ],
+            }
+        })
+        assert len(vr_huge) > upstream_errors.MAX_STORED_ERROR_LEN
+        r_huge = upstream_errors.classify_upstream_error(403, vr_huge, {"content-type": "application/json"})
+        assert r_huge["validation_url"] == verify_url
+        assert verify_url in r_huge["stored_body"]
+
+        # 支持 Help.links 回退并过滤非 http(s) 协议
+        vr_help = json.dumps({
+            "error": {
+                "message": "Verify your account.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {"reason": "VALIDATION_REQUIRED"},
+                    {"links": [{"description": "Verify", "url": "javascript:alert(1)"}, {"description": "Open verify", "url": "https://accounts.google.com/verify"}]},
+                ],
+            }
+        })
+        r_help = upstream_errors.classify_upstream_error(403, vr_help, {"content-type": "application/json"})
+        assert r_help["validation_url"] == "https://accounts.google.com/verify"
+        assert r_help["validation_url_link_text"] == "Open verify"
+
+        # 非 VALIDATION_REQUIRED 的 403 不应将 Help.links 误当成验证链接
+        pd_help = json.dumps({
+            "error": {
+                "message": "Permission denied.",
+                "status": "PERMISSION_DENIED",
+                "details": [{"links": [{"description": "Docs", "url": "https://example.com/docs"}]}],
+            }
+        })
+        r_pd = upstream_errors.classify_upstream_error(403, pd_help, {"content-type": "application/json"})
+        assert r_pd["category"] == "permission_denied"
+        assert "validation_url" not in r_pd
 
         ul = json.dumps({"error": {"message": "UNSUPPORTED_LOCATION"}})
         r2 = upstream_errors.classify_upstream_error(403, ul, {"content-type": "application/json"})
