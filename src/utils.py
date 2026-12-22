@@ -22,7 +22,8 @@ security = HTTPBearer()
 # Antigravity CLI 客户端版本常量（与官方自动更新清单同步；2026-12-22 最新为 1.6.2）
 _DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.6.2"
 
-# 已确认与版本号严格成对的官方构建 CL 表（均为 linux-x64 官方发布包静态逆向所得）。
+# 已确认与版本号严格成对的官方构建 CL 表（linux-x64 与 windows-x64 官方发布包
+# 静态逆向所得，两平台同源同值）。
 # 发布清单不包含 cl 字段：绝不将新版版本号与旧版 cl 混搭发送；
 # 如需为自定义版本指定匹配 cl，可通过环境变量 ANTIGRAVITY_CLI_BUILD_CL 配置。
 #
@@ -112,8 +113,10 @@ def get_antigravity_user_agent(purpose: Optional[str] = None) -> str:
     属 IDE 与远程控制场景，CLI 直连时不出现。其中 IDE/插件标识的来源已核对：
     取自请求上下文中的 YetiClientInfo（App/Version 两个字段），仅在 IDE 插件或
     ACP 客户端接入时存在；官方 CLI 直连请求不携带，因此本代理也不拼接。
-    os_type / arch 为官方二进制的编译期常量（Go 的 runtime.GOOS / GOARCH），
-    windows-amd64 构建的取值即 windows / amd64。
+    os_type / arch 为官方二进制的编译期常量（Go 的 runtime.GOOS / GOARCH）。
+    2026-12-22 已对官方 windows-x64 包（SHA-512 与 manifest/windows_amd64.json
+    一致）静态逆向验证：userAgent 引用的字符串常量即 "windows" / "amd64"，
+    与默认值相同；cl 与字段拼接顺序同 linux-x64 一致。
 
     当发布清单升级到尚未录入匹配 cl 的新版本且未设置 ANTIGRAVITY_CLI_BUILD_CL 时，
     会自动省略 cl 字段，避免出现新版版本号搭配旧版 cl 的不一致问题。
@@ -167,7 +170,7 @@ _refresh_cli_version_in_background()
 
 # Antigravity OAuth Configuration
 # 从环境变量读取（.env 会被自动加载），环境变量优先。
-# 默认值为官方 CLI (linux-x64) 所用的 Google OAuth client 凭据，
+# 默认值为官方 CLI 所用的 Google OAuth client 凭据（linux-x64 与 windows-x64 包一致），
 # 2026-11-27 从官方 v1.5.18 二进制提取，已经 Google token 端点与端到端授权验证；
 # 2026-12-22 核对官方 v1.6.2 二进制：client_id 与 client_secret 均未变更，继续沿用。
 # 该凭据随官方 CLI 公开分发，属公开常量而非机密。
