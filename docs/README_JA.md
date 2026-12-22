@@ -13,7 +13,7 @@
 
 **初期インストール**
 ```bash
-curl -o termux-install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/termux-install.sh" && chmod +x termux-install.sh && ./termux-install.sh
+curl -o termux-install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/termux-install.sh" && chmod +x termux-install.sh && ./termux-install.sh
 ```
 
 **サービス再起動**
@@ -26,7 +26,7 @@ bash termux-start.sh
 
 **初期インストール**
 ```powershell
-iex (iwr "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.ps1" -UseBasicParsing).Content
+iex (iwr "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.ps1" -UseBasicParsing).Content
 ```
 
 **サービス再起動**
@@ -36,7 +36,7 @@ iex (iwr "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/ins
 
 **初期インストール**
 ```bash
-curl -o install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
+curl -o install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
 ```
 
 **サービス再起動**
@@ -49,7 +49,7 @@ bash start.sh
 
 **初期インストール**
 ```bash
-curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
+curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
 ```
 
 **サービス再起動**
@@ -635,9 +635,9 @@ for part in response.candidates[0].content.parts:
 
 ```bash
 cd frontend
-npm install
+pnpm install
 npm run dev     # 開発モード、ポート3000、バックエンドAPIをプロキシ
-npm run build    # dist/ にビルド（本番で使用）
+pnpm build    # dist/ にビルド（本番で使用）
 ```
 
 バックエンドは `dist/` のコンパイル済み静的ファイルを直接配信します。Node.jsランタイムは不要です。

@@ -17,12 +17,26 @@ from config import (
 from log import log
 
 from src.httpx_client import get_async, post_async
+from src.upstream_errors import classify_upstream_error, truncate_error_body
+
+_OAUTH_REQUEST_TIMEOUT = 30.0
 
 
 class TokenError(Exception):
     """Token相关错误"""
 
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        response_body: str = "",
+        content_type: str = "",
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.response_body = response_body
+        self.content_type = content_type
 
 
 class Credentials:
@@ -49,9 +63,13 @@ class Credentials:
         if not self.expires_at:
             return True
 
+        expires_at = self.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
         # 提前3分钟认为过期
         buffer = timedelta(minutes=3)
-        return (self.expires_at - buffer) <= datetime.now(timezone.utc)
+        return (expires_at - buffer) <= datetime.now(timezone.utc)
 
     async def refresh_if_needed(self) -> bool:
         """如果需要则刷新token"""
@@ -83,56 +101,81 @@ class Credentials:
                 token_url,
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=_OAUTH_REQUEST_TIMEOUT,
             )
             response.raise_for_status()
 
             token_data = response.json()
-            self.access_token = token_data["access_token"]
+            if not isinstance(token_data, dict) or not isinstance(token_data.get("access_token"), str) or not token_data["access_token"]:
+                raise TokenError("OAuth 响应缺少有效的 access_token", status_code=response.status_code)
 
+            new_access_token = token_data["access_token"]
+            new_expires_at = self.expires_at
             if "expires_in" in token_data:
                 expires_in = int(token_data["expires_in"])
                 current_utc = datetime.now(timezone.utc)
-                self.expires_at = current_utc + timedelta(seconds=expires_in)
+                new_expires_at = current_utc + timedelta(seconds=expires_in)
                 log.debug(
                     f"Token刷新: 当前UTC时间={current_utc.isoformat()}, "
                     f"有效期={expires_in}秒, "
-                    f"过期时间={self.expires_at.isoformat()}"
+                    f"过期时间={new_expires_at.isoformat()}"
                 )
 
-            if "refresh_token" in token_data:
+            self.access_token = new_access_token
+            self.expires_at = new_expires_at
+
+            if isinstance(token_data.get("refresh_token"), str) and token_data["refresh_token"]:
                 self.refresh_token = token_data["refresh_token"]
 
             log.debug(f"Token刷新成功，过期时间: {self.expires_at}")
 
+        except TokenError:
+            raise
         except Exception as e:
-            error_msg = str(e)
             status_code = None
-            if hasattr(e, 'response') and hasattr(e.response, 'status_code'):
-                status_code = e.response.status_code
-                error_msg = f"Token刷新失败 (HTTP {status_code}): {error_msg}"
+            response_body = ""
+            content_type = ""
+            resp = getattr(e, "response", None)
+            if resp is not None:
+                status_code = getattr(resp, "status_code", None)
+                content_type = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
+                try:
+                    response_body = resp.text or ""
+                except Exception:
+                    response_body = ""
+
+            if status_code is not None:
+                classified = classify_upstream_error(
+                    status_code, response_body, {"content-type": content_type}
+                )
+                error_msg = f"Token刷新失败 (HTTP {status_code}): {classified['summary']}"
             else:
-                error_msg = f"Token刷新失败: {error_msg}"
+                error_msg = f"Token刷新失败: {str(e)}"
 
             log.error(error_msg)
-            token_error = TokenError(error_msg)
-            token_error.status_code = status_code
-            raise token_error
+            raise TokenError(
+                error_msg,
+                status_code=status_code,
+                response_body=truncate_error_body(response_body),
+                content_type=content_type,
+            )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Credentials":
         """从字典创建凭证"""
-        # 处理过期时间
+        # 处理过期时间（兼容 Z、+HH:MM、-HH:MM 与无时区 ISO 字符串）
         expires_at = None
         if "expiry" in data and data["expiry"]:
+            expiry_str = data["expiry"]
             try:
-                expiry_str = data["expiry"]
                 if isinstance(expiry_str, str):
-                    if expiry_str.endswith("Z"):
-                        expires_at = datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
-                    elif "+" in expiry_str:
-                        expires_at = datetime.fromisoformat(expiry_str)
-                    else:
-                        expires_at = datetime.fromisoformat(expiry_str).replace(tzinfo=timezone.utc)
+                    normalized = expiry_str.strip()
+                    if normalized.endswith("Z"):
+                        normalized = normalized[:-1] + "+00:00"
+                    parsed = datetime.fromisoformat(normalized)
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    expires_at = parsed
             except ValueError:
                 log.warning(f"无法解析过期时间: {expiry_str}")
 
@@ -225,11 +268,16 @@ class Flow:
             oauth_base_url = await get_oauth_proxy_url()
             token_url = f"{oauth_base_url.rstrip('/')}/token"
             response = await post_async(
-                token_url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}
+                token_url,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=_OAUTH_REQUEST_TIMEOUT,
             )
             response.raise_for_status()
 
             token_data = response.json()
+            if not isinstance(token_data, dict) or not isinstance(token_data.get("access_token"), str) or not token_data["access_token"]:
+                raise TokenError("OAuth 响应缺少有效的 access_token", status_code=response.status_code)
 
             # 计算过期时间
             expires_at = None
@@ -248,10 +296,34 @@ class Flow:
 
             return self.credentials
 
+        except TokenError:
+            raise
         except Exception as e:
-            error_msg = f"获取token失败: {str(e)}"
+            status_code = None
+            response_body = ""
+            content_type = ""
+            resp = getattr(e, "response", None)
+            if resp is not None:
+                status_code = getattr(resp, "status_code", None)
+                content_type = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
+                try:
+                    response_body = resp.text or ""
+                except Exception:
+                    response_body = ""
+            if status_code is not None:
+                classified = classify_upstream_error(
+                    status_code, response_body, {"content-type": content_type}
+                )
+                error_msg = f"获取token失败 (HTTP {status_code}): {classified['summary']}"
+            else:
+                error_msg = f"获取token失败: {str(e)}"
             log.error(error_msg)
-            raise TokenError(error_msg)
+            raise TokenError(
+                error_msg,
+                status_code=status_code,
+                response_body=truncate_error_body(response_body),
+                content_type=content_type,
+            )
 
 
 # 工具函数
@@ -263,10 +335,13 @@ async def get_user_info(credentials: Credentials) -> Optional[Dict[str, Any]]:
         googleapis_base_url = await get_googleapis_proxy_url()
         userinfo_url = f"{googleapis_base_url.rstrip('/')}/oauth2/v2/userinfo"
         response = await get_async(
-            userinfo_url, headers={"Authorization": f"Bearer {credentials.access_token}"}
+            userinfo_url,
+            headers={"Authorization": f"Bearer {credentials.access_token}"},
+            timeout=_OAUTH_REQUEST_TIMEOUT,
         )
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+        return data if isinstance(data, dict) else None
     except Exception as e:
         log.error(f"获取用户信息失败: {e}")
         return None
@@ -275,10 +350,7 @@ async def get_user_info(credentials: Credentials) -> Optional[Dict[str, Any]]:
 async def get_user_email(credentials: Credentials) -> Optional[str]:
     """获取用户邮箱地址"""
     try:
-        # 确保凭证有效
-        await credentials.refresh_if_needed()
-
-        # 调用Google userinfo API获取邮箱
+        # 调用Google userinfo API获取邮箱（内部会按需刷新凭证）
         user_info = await get_user_info(credentials)
         if user_info:
             email = user_info.get("email")
@@ -297,22 +369,33 @@ async def get_user_email(credentials: Credentials) -> Optional[str]:
         return None
 
 
-async def fetch_project_id_and_tier(
+def _map_raw_tier(raw_tier: Optional[str]) -> Optional[str]:
+    """将 loadCodeAssist 返回的 raw tier 按关键词映射为统一 tier（小写）。"""
+    if not raw_tier or not isinstance(raw_tier, str):
+        return None
+
+    lowered = raw_tier.lower()
+    if "ultra" in lowered:
+        return "ultra"
+    if "pro" in lowered:
+        return "pro"
+    if "free" in lowered:
+        return "free"
+
+    return "free"
+
+
+async def fetch_project_id_and_tier_with_status(
     access_token: str,
     user_agent: str,
     api_base_url: str,
-) -> Tuple[Optional[str], Optional[str]]:
+) -> Tuple[Optional[str], Optional[str], bool, Optional[str]]:
     """
-    从 API 获取 project_id 和订阅等级
-
-    Args:
-        access_token: Google OAuth access token
-        user_agent: User-Agent header
-        api_base_url: API base URL (e.g., antigravity endpoint)
+    从 API 获取 project_id 和订阅等级，同时返回真实调用状态。
 
     Returns:
-        (project_id, subscription_tier)
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
+        (project_id, subscription_tier, ok, error_summary)
+        subscription_tier 可能是 "free", "pro", "ultra" 或 None
     """
     headers = {
         'User-Agent': user_agent,
@@ -321,24 +404,6 @@ async def fetch_project_id_and_tier(
         'Accept-Encoding': 'gzip'
     }
 
-    def _map_raw_tier(raw_tier: Optional[str]) -> Optional[str]:
-        """将 loadCodeAssist 返回的 raw tier 按关键词映射为统一 tier。"""
-        if not raw_tier:
-            return None
-
-        lowered = raw_tier.lower()
-        if "ultra" in lowered:
-            return "ultra"
-        if "pro" in lowered:
-            return "pro"
-        if "free" in lowered:
-            return "free"
-
-        return "free"
-
-    subscription_tier = None
-
-    # 步骤 1: 尝试 loadCodeAssist
     try:
         project_id, raw_tier = await _try_load_code_assist(api_base_url, headers)
         subscription_tier = _map_raw_tier(raw_tier)
@@ -349,16 +414,35 @@ async def fetch_project_id_and_tier(
             )
 
         if project_id:
-            return project_id, subscription_tier
+            return project_id, subscription_tier, True, None
 
         log.warning("[fetch_project_id_and_tier] loadCodeAssist did not return project_id")
+        return "aicode-consumers", subscription_tier, False, "loadCodeAssist 未返回 project_id（账号可能未激活）"
 
     except Exception as e:
-        log.warning(f"[fetch_project_id_and_tier] loadCodeAssist failed: {type(e).__name__}: {e}")
+        error_msg = f"{type(e).__name__}: {e}"
+        log.warning(f"[fetch_project_id_and_tier] loadCodeAssist failed: {error_msg}")
+        return "aicode-consumers", None, False, str(e)
 
-    # 获取失败 -> 使用固定回退值，避免空 project_id 写入数据库
-    log.warning("[fetch_project_id_and_tier] 使用回退 project_id: aicode-consumers")
-    return "aicode-consumers", subscription_tier
+
+async def fetch_project_id_and_tier(
+    access_token: str,
+    user_agent: str,
+    api_base_url: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    从 API 获取 project_id 和订阅等级（兼容旧签名）。
+
+    Returns:
+        (project_id, subscription_tier)
+        subscription_tier 可能是 "free", "pro", "ultra" 或 None（获取失败时回退 project_id 为 "aicode-consumers"）
+    """
+    project_id, subscription_tier, ok, _ = await fetch_project_id_and_tier_with_status(
+        access_token, user_agent, api_base_url
+    )
+    if not ok:
+        log.warning("[fetch_project_id_and_tier] 使用回退 project_id: aicode-consumers")
+    return project_id, subscription_tier
 
 
 async def _try_load_code_assist(
@@ -370,7 +454,6 @@ async def _try_load_code_assist(
 
     Returns:
         (project_id, subscription_tier) 元组
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
     """
     request_url = f"{api_base_url.rstrip('/')}/v1internal:loadCodeAssist"
     request_body = {
@@ -386,28 +469,30 @@ async def _try_load_code_assist(
         request_url,
         json=request_body,
         headers=headers,
-        timeout=30.0,
+        timeout=_OAUTH_REQUEST_TIMEOUT,
     )
 
     log.debug(f"[loadCodeAssist] Response status: {response.status_code}")
 
     if response.status_code == 200:
         response_text = response.text
-        log.debug(f"[loadCodeAssist] Response body: {response_text}")
+        log.debug(f"[loadCodeAssist] Response body: {response_text[:1000]}")
 
         data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("loadCodeAssist 响应不是 JSON 对象")
         log.debug(f"[loadCodeAssist] Response JSON keys: {list(data.keys())}")
 
         # 提取订阅等级 - 优先使用 paidTier（更准确反映实际权益）
-        paid_tier = data.get("paidTier", {})
-        current_tier = data.get("currentTier", {})
+        paid_tier = data.get("paidTier") if isinstance(data.get("paidTier"), dict) else {}
+        current_tier = data.get("currentTier") if isinstance(data.get("currentTier"), dict) else {}
 
         # paidTier.id 优先，然后是 currentTier.id
         subscription_tier = None
-        if isinstance(paid_tier, dict) and paid_tier.get("id"):
+        if paid_tier.get("id"):
             subscription_tier = paid_tier.get("id")
             log.info(f"[loadCodeAssist] Found paidTier: {subscription_tier}")
-        elif isinstance(current_tier, dict) and current_tier.get("id"):
+        elif current_tier.get("id"):
             subscription_tier = current_tier.get("id")
             log.info(f"[loadCodeAssist] Found currentTier: {subscription_tier}")
 
@@ -415,8 +500,16 @@ async def _try_load_code_assist(
         if current_tier:
             log.info("[loadCodeAssist] User is already activated")
 
-            # 使用服务器返回的 project_id
-            project_id = data.get("cloudaicompanionProject")
+            # 使用服务器返回的 project_id（兼容字符串或对象形态）
+            raw_project = data.get("cloudaicompanionProject")
+            project_id = None
+            if isinstance(raw_project, str) and raw_project.strip():
+                project_id = raw_project.strip()
+            elif isinstance(raw_project, dict):
+                nested = raw_project.get("id") or raw_project.get("projectId")
+                if isinstance(nested, str) and nested.strip():
+                    project_id = nested.strip()
+
             if project_id:
                 log.info(f"[loadCodeAssist] Successfully fetched project_id: {project_id}, tier: {subscription_tier}")
                 return project_id, subscription_tier
@@ -425,8 +518,10 @@ async def _try_load_code_assist(
             return None, subscription_tier
         else:
             log.info("[loadCodeAssist] User not activated yet (no currentTier)")
-            return None, None
+            return None, subscription_tier
     else:
-        log.warning(f"[loadCodeAssist] Failed: HTTP {response.status_code}")
-        log.warning(f"[loadCodeAssist] Response body: {response.text[:500]}")
-        raise Exception(f"HTTP {response.status_code}: {response.text[:200]}")
+        classified = classify_upstream_error(
+            response.status_code, response.text or "", dict(response.headers)
+        )
+        log.warning(f"[loadCodeAssist] Failed: HTTP {response.status_code} - {classified['summary']}")
+        raise Exception(f"HTTP {response.status_code}: {classified['summary']}")

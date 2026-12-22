@@ -3,6 +3,7 @@
 """
 
 import os
+import time
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
@@ -13,6 +14,10 @@ from src.httpx_client import get_async
 
 # 创建路由器
 router = APIRouter(prefix="/version", tags=["version"])
+
+_GITHUB_VERSION_URL = "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/version.txt"
+_UPDATE_CACHE_TTL = 300.0
+_update_cache: dict = {"ts": 0.0, "data": None}
 
 
 @router.get("/info")
@@ -56,45 +61,49 @@ async def get_version_info(check_update: bool = False):
             "date": version_data.get('date', '')
         }
 
-        # 如果需要检查更新
+        # 如果需要检查更新（带 5 分钟缓存，防止高频外部请求）
         if check_update:
-            try:
-                # 直接获取GitHub上的version.txt文件
-                github_version_url = "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/version.txt"
+            now = time.monotonic()
+            cached = _update_cache["data"]
+            if cached and (now - _update_cache["ts"]) < _UPDATE_CACHE_TTL:
+                response_data.update(cached)
+            else:
+                try:
+                    # 直接获取GitHub上的version.txt文件
+                    resp = await get_async(_GITHUB_VERSION_URL, timeout=10.0)
 
-                # 使用统一的httpx客户端
-                resp = await get_async(github_version_url, timeout=10.0)
+                    if resp.status_code == 200:
+                        remote_version_data = {}
+                        for line in resp.text.strip().split('\n'):
+                            line = line.strip()
+                            if '=' in line:
+                                key, value = line.split('=', 1)
+                                remote_version_data[key] = value
 
-                if resp.status_code == 200:
-                    # 解析远程version.txt
-                    remote_version_data = {}
-                    for line in resp.text.strip().split('\n'):
-                        line = line.strip()
-                        if '=' in line:
-                            key, value = line.split('=', 1)
-                            remote_version_data[key] = value
+                        latest_hash = remote_version_data.get('full_hash', '')
+                        latest_short_hash = remote_version_data.get('short_hash', '')
+                        current_hash = version_data.get('full_hash', '')
 
-                    latest_hash = remote_version_data.get('full_hash', '')
-                    latest_short_hash = remote_version_data.get('short_hash', '')
-                    current_hash = version_data.get('full_hash', '')
+                        has_update = (current_hash != latest_hash) if current_hash and latest_hash else None
+                        update_info = {
+                            "check_update": True,
+                            "has_update": has_update,
+                            "latest_version": latest_short_hash,
+                            "latest_hash": latest_hash,
+                            "latest_message": remote_version_data.get('message', ''),
+                            "latest_date": remote_version_data.get('date', ''),
+                        }
+                        _update_cache["ts"] = now
+                        _update_cache["data"] = update_info
+                        response_data.update(update_info)
+                    else:
+                        response_data['check_update'] = False
+                        response_data['update_error'] = f"GitHub返回错误: {resp.status_code}"
 
-                    has_update = (current_hash != latest_hash) if current_hash and latest_hash else None
-
-                    response_data['check_update'] = True
-                    response_data['has_update'] = has_update
-                    response_data['latest_version'] = latest_short_hash
-                    response_data['latest_hash'] = latest_hash
-                    response_data['latest_message'] = remote_version_data.get('message', '')
-                    response_data['latest_date'] = remote_version_data.get('date', '')
-                else:
-                    # GitHub获取失败，但不影响基本版本信息
+                except Exception as e:
+                    log.debug(f"检查更新失败: {e}")
                     response_data['check_update'] = False
-                    response_data['update_error'] = f"GitHub返回错误: {resp.status_code}"
-
-            except Exception as e:
-                log.debug(f"检查更新失败: {e}")
-                response_data['check_update'] = False
-                response_data['update_error'] = str(e)
+                    response_data['update_error'] = str(e)
 
         return JSONResponse(response_data)
 

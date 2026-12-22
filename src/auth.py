@@ -3,10 +3,10 @@
 """
 
 import asyncio
+import secrets
 import socket
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,7 +21,7 @@ from log import log
 from .google_oauth_api import (
     Credentials,
     Flow,
-    fetch_project_id_and_tier,
+    fetch_project_id_and_tier_with_status,
     get_user_email,
 )
 from .storage.database import get_database
@@ -48,6 +48,8 @@ def _prepare_credentials_data(credentials: Credentials, project_id: str, subscri
         "refresh_token": credentials.refresh_token,
         "project_id": project_id,
     }
+    if subscription_tier:
+        creds_data["tier"] = subscription_tier
 
     if credentials.expires_at:
         if credentials.expires_at.tzinfo is None:
@@ -61,8 +63,9 @@ def _prepare_credentials_data(credentials: Credentials, project_id: str, subscri
 
 def _cleanup_auth_flow_server(state: str):
     """清理认证流程的服务器资源"""
-    if state in auth_flows:
-        flow_data_to_clean = auth_flows[state]
+    with _auth_flows_lock:
+        flow_data_to_clean = auth_flows.pop(state, None)
+    if flow_data_to_clean:
         try:
             if flow_data_to_clean.get("server"):
                 server = flow_data_to_clean["server"]
@@ -70,7 +73,6 @@ def _cleanup_auth_flow_server(state: str):
                 async_shutdown_server(server, port)
         except Exception as e:
             log.debug(f"关闭服务器时出错: {e}")
-        del auth_flows[state]
 
 
 @contextmanager
@@ -92,10 +94,17 @@ def _patch_oauthlib_validation():
         module.validate_token_parameters = original_validate
 
 
-# 全局状态管理 - 严格限制大小
-auth_flows = {}  # 存储进行中的认证流程
+# 全局状态管理 - 严格限制大小，使用锁保护跨线程读写
+auth_flows: Dict[str, Dict[str, Any]] = {}  # 存储进行中的认证流程
+_auth_flows_lock = threading.Lock()
 MAX_AUTH_FLOWS = 20  # 严格限制最大认证流程数
 DEFAULT_PROJECT_ID = "aicode-consumers"  # 获取不到 project_id 时的回退值
+
+
+def _mask_state(state: Optional[str]) -> str:
+    if not state:
+        return "None"
+    return f"***{state[-6:]}" if len(state) > 6 else "***"
 
 
 def cleanup_expired_flows():
@@ -103,55 +112,47 @@ def cleanup_expired_flows():
     current_time = time.time()
     EXPIRY_TIME = 600  # 10分钟过期
 
-    # 直接遍历删除，避免创建额外列表
-    states_to_remove = [
-        state
-        for state, flow_data in auth_flows.items()
-        if current_time - flow_data["created_at"] > EXPIRY_TIME
-    ]
-
-    # 批量清理，提高效率
-    cleaned_count = 0
-    for state in states_to_remove:
-        flow_data = auth_flows.get(state)
-        if flow_data:
-            # 快速关闭可能存在的服务器
-            try:
-                if flow_data.get("server"):
-                    server = flow_data["server"]
-                    port = flow_data.get("callback_port")
-                    async_shutdown_server(server, port)
-            except Exception as e:
-                log.debug(f"清理过期流程时启动异步关闭服务器失败: {e}")
-
-            cleaned_count += 1
-
-    if cleaned_count > 0:
+    removed_flows = []
+    with _auth_flows_lock:
+        states_to_remove = [
+            state
+            for state, flow_data in auth_flows.items()
+            if current_time - flow_data.get("created_at", 0) > EXPIRY_TIME
+        ]
         for state in states_to_remove:
-            auth_flows.pop(state, None)
-        log.info(f"清理了 {cleaned_count} 个过期的认证流程")
+            flow_data = auth_flows.pop(state, None)
+            if flow_data:
+                removed_flows.append(flow_data)
+
+    for flow_data in removed_flows:
+        try:
+            if flow_data.get("server"):
+                async_shutdown_server(flow_data["server"], flow_data.get("callback_port"))
+        except Exception as e:
+            log.debug(f"清理过期流程时启动异步关闭服务器失败: {e}")
+
+    if removed_flows:
+        log.info(f"清理了 {len(removed_flows)} 个过期的认证流程")
 
 
 async def find_available_port(start_port: int = None) -> int:
-    """动态查找可用端口"""
+    """动态查找可用端口（仅绑定回环地址 127.0.0.1）"""
     if start_port is None:
         start_port = await get_callback_port()
 
-    # 首先尝试默认端口
-    for port in range(start_port, start_port + 100):  # 尝试100个端口
+    for port in range(start_port, start_port + 100):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s.bind(("0.0.0.0", port))
+                s.bind(("127.0.0.1", port))
                 log.info(f"找到可用端口: {port}")
                 return port
         except OSError:
             continue
 
-    # 如果都不可用，让系统自动分配端口
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("0.0.0.0", 0))
+            s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
             log.info(f"系统分配可用端口: {port}")
             return port
@@ -161,17 +162,12 @@ async def find_available_port(start_port: int = None) -> int:
 
 
 def create_callback_server(port: int) -> HTTPServer:
-    """创建指定端口的回调服务器，优化快速关闭"""
+    """创建指定端口的回调服务器（仅监听 127.0.0.1），优化快速关闭"""
     try:
-        # 服务器监听0.0.0.0
-        server = HTTPServer(("0.0.0.0", port), AuthCallbackHandler)
-
-        # 设置socket选项以支持快速关闭
+        server = HTTPServer(("127.0.0.1", port), AuthCallbackHandler)
         server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # 设置较短的超时时间
         server.timeout = 1.0
-
-        log.info(f"创建OAuth回调服务器，监听端口: {port}")
+        log.info(f"创建OAuth回调服务器，监听 127.0.0.1:{port}")
         return server
     except OSError as e:
         log.error(f"创建端口{port}的服务器失败: {e}")
@@ -185,31 +181,52 @@ class AuthCallbackHandler(BaseHTTPRequestHandler):
         query_components = parse_qs(urlparse(self.path).query)
         code = query_components.get("code", [None])[0]
         state = query_components.get("state", [None])[0]
+        oauth_error = query_components.get("error", [None])[0]
+        oauth_error_desc = query_components.get("error_description", [""])[0]
 
-        log.info(f"收到OAuth回调: code={'已获取' if code else '未获取'}, state={state}")
+        log.info(
+            f"收到OAuth回调: code={'已获取' if code else '未获取'}, "
+            f"error={oauth_error or '无'}, state={_mask_state(state)}"
+        )
 
-        if code and state and state in auth_flows:
-            # 更新流程状态
-            auth_flows[state]["code"] = code
-            auth_flows[state]["completed"] = True
-
-            log.info(f"OAuth回调成功处理: state={state}")
-
-            self.send_response(200)
-            self.send_header("Content-type", "text/html")
+        if oauth_error and state:
+            with _auth_flows_lock:
+                flow_data = auth_flows.get(state)
+                if flow_data:
+                    flow_data["error"] = f"{oauth_error}: {oauth_error_desc}".strip(": ")
+                    flow_data["completed"] = True
+            self.send_response(400)
+            self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
-            # 成功页面
+            self.wfile.write(
+                b"<h1>Authentication failed.</h1><p>Authorization was denied or cancelled. Please return to the panel and try again.</p>"
+            )
+            return
+
+        matched = False
+        if code and state:
+            with _auth_flows_lock:
+                flow_data = auth_flows.get(state)
+                if flow_data:
+                    flow_data["code"] = code
+                    flow_data["completed"] = True
+                    matched = True
+
+        if matched:
+            log.info(f"OAuth回调成功处理: state={_mask_state(state)}")
+            self.send_response(200)
+            self.send_header("Content-type", "text/html; charset=utf-8")
+            self.end_headers()
             self.wfile.write(
                 b"<h1>OAuth authentication successful!</h1><p>You can close this window. Please return to the original page and click 'Get Credentials' button.</p>"
             )
         else:
             self.send_response(400)
-            self.send_header("Content-type", "text/html")
+            self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(b"<h1>Authentication failed.</h1><p>Please try again.</p>")
 
     def log_message(self, format, *args):
-        # 减少日志噪音
         pass
 
 
@@ -217,15 +234,17 @@ async def create_auth_url(
     project_id: Optional[str] = None, user_session: str = None
 ) -> Dict[str, Any]:
     """创建认证URL，支持动态端口分配（Antigravity模式）"""
+    callback_server = None
+    callback_port = None
     try:
-        # 动态分配端口
+        # 先清理过期流程，避免误淘汰活跃流程
+        cleanup_expired_flows()
+
         callback_port = await find_available_port()
         callback_url = f"http://{CALLBACK_HOST}:{callback_port}"
 
-        # 立即启动回调服务器
         try:
             callback_server = create_callback_server(callback_port)
-            # 在后台线程中运行服务器
             server_thread = threading.Thread(
                 target=callback_server.serve_forever,
                 daemon=True,
@@ -240,7 +259,6 @@ async def create_auth_url(
                 "error": f"无法启动OAuth回调服务器，端口{callback_port}: {str(e)}",
             }
 
-        # 创建OAuth流程（Antigravity配置）
         flow = Flow(
             client_id=ANTIGRAVITY_CLIENT_ID,
             client_secret=ANTIGRAVITY_CLIENT_SECRET,
@@ -248,51 +266,39 @@ async def create_auth_url(
             redirect_uri=callback_url,
         )
 
-        # 生成状态标识符，包含用户会话信息
-        if user_session:
-            state = f"{user_session}_{str(uuid.uuid4())}"
-        else:
-            state = str(uuid.uuid4())
-
-        # 生成认证URL
+        # state 仅使用随机不透明令牌，绝不嵌入面板会话令牌或明文密码
+        state = secrets.token_urlsafe(32)
         auth_url = flow.get_auth_url(state=state)
 
-        # 严格控制认证流程数量 - 超过限制时立即清理最旧的
-        if len(auth_flows) >= MAX_AUTH_FLOWS:
-            # 清理最旧的认证流程
-            oldest_state = min(auth_flows.keys(), key=lambda k: auth_flows[k].get("created_at", 0))
+        evicted_flow = None
+        with _auth_flows_lock:
+            if len(auth_flows) >= MAX_AUTH_FLOWS:
+                oldest_state = min(auth_flows.keys(), key=lambda k: auth_flows[k].get("created_at", 0))
+                evicted_flow = auth_flows.pop(oldest_state, None)
+                log.debug(f"Removed oldest auth flow: {_mask_state(oldest_state)}")
+
+            auth_flows[state] = {
+                "flow": flow,
+                "project_id": project_id,
+                "user_session": user_session,
+                "callback_port": callback_port,
+                "callback_url": callback_url,
+                "server": callback_server,
+                "server_thread": server_thread,
+                "code": None,
+                "error": None,
+                "completed": False,
+                "created_at": time.time(),
+                "auto_project_detection": project_id is None,
+            }
+
+        if evicted_flow and evicted_flow.get("server"):
             try:
-                # 清理服务器资源
-                old_flow = auth_flows[oldest_state]
-                if old_flow.get("server"):
-                    server = old_flow["server"]
-                    port = old_flow.get("callback_port")
-                    async_shutdown_server(server, port)
+                async_shutdown_server(evicted_flow["server"], evicted_flow.get("callback_port"))
             except Exception as e:
-                log.warning(f"Failed to cleanup old auth flow {oldest_state}: {e}")
+                log.warning(f"Failed to cleanup old auth flow server: {e}")
 
-            del auth_flows[oldest_state]
-            log.debug(f"Removed oldest auth flow: {oldest_state}")
-
-        # 保存流程状态
-        auth_flows[state] = {
-            "flow": flow,
-            "project_id": project_id,  # 可能为None，稍后在回调时确定
-            "user_session": user_session,
-            "callback_port": callback_port,  # 存储分配的端口
-            "callback_url": callback_url,  # 存储完整回调URL
-            "server": callback_server,  # 存储服务器实例
-            "server_thread": server_thread,  # 存储服务器线程
-            "code": None,
-            "completed": False,
-            "created_at": time.time(),
-            "auto_project_detection": project_id is None,  # 标记是否需要自动检测项目ID
-        }
-
-        # 清理过期的流程（30分钟）
-        cleanup_expired_flows()
-
-        log.info(f"OAuth流程已创建: state={state}, project_id={project_id}")
+        log.info(f"OAuth流程已创建: state={_mask_state(state)}, project_id={project_id}")
         log.info(f"用户需要访问认证URL，然后OAuth会回调到 {callback_url}")
         log.info(f"为此认证流程分配的端口: {callback_port}")
 
@@ -306,6 +312,8 @@ async def create_auth_url(
         }
 
     except Exception as e:
+        if callback_server is not None:
+            async_shutdown_server(callback_server, callback_port)
         log.error(f"创建认证URL失败: {e}")
         return {"success": False, "error": str(e)}
 
@@ -321,7 +329,6 @@ async def _save_antigravity_credential(
     Returns:
         认证成功的结果字典
     """
-    # 自动获取邮箱
     email = None
     try:
         email = await get_user_email(credentials)
@@ -333,31 +340,29 @@ async def _save_antigravity_credential(
         log.error("Antigravity OAuth认证失败：无法获取邮箱")
         return {"success": False, "error": "无法获取账户邮箱，认证失败"}
 
-    # 自动获取 project_id / tier
+    email = email.strip().lower()
+
     log.info("Antigravity模式：从API获取project_id/tier...")
     antigravity_url = await get_antigravity_api_url()
-    project_id, subscription_tier = await fetch_project_id_and_tier(
+    project_id, subscription_tier, project_ok, project_err = await fetch_project_id_and_tier_with_status(
         credentials.access_token,
         get_antigravity_user_agent(),
-        antigravity_url
+        antigravity_url,
     )
-    if project_id:
+    if project_ok and project_id:
         log.info(f"成功从API获取project_id: {project_id}, tier: {subscription_tier}")
     else:
-        project_id = DEFAULT_PROJECT_ID
-        log.warning(f"无法从API获取project_id，使用默认project_id: {project_id}")
+        project_id = project_id or DEFAULT_PROJECT_ID
+        log.warning(f"无法从API获取project_id ({project_err})，使用默认project_id: {project_id}")
 
-    # tier 获取失败时兜底为 free（避免 None 入库）
     if not subscription_tier:
         subscription_tier = "free"
         log.warning("无法从API获取订阅等级，tier 兜底为 free")
 
-    # 保存凭证（email 为唯一键，同邮箱自动覆盖去重）
     database = await get_database()
     creds_data = _prepare_credentials_data(
         credentials, project_id, subscription_tier=subscription_tier
     )
-    creds_data["tier"] = subscription_tier
     stored = await database.store_credential(email, creds_data)
     if not stored:
         _cleanup_auth_flow_server(state)
@@ -371,7 +376,6 @@ async def _save_antigravity_credential(
             ),
         }
 
-    # 回读校验：确保凭证真实入库，杜绝任何静默写失败被误报为成功
     saved = await database.get_credential(email)
     if not saved or not (saved.get("refresh_token") or saved.get("access_token")):
         _cleanup_auth_flow_server(state)
@@ -381,10 +385,11 @@ async def _save_antigravity_credential(
             "error": "凭证写入数据库后回读失败，凭证未真正入库。请查看服务日志。",
         }
 
-    # 创建默认状态记录
     try:
         default_state = {
             "error_codes": [],
+            "error_messages": {},
+            "model_cooldowns": {},
             "disabled": False,
             "last_success": time.time(),
             "tier": subscription_tier,
@@ -398,7 +403,6 @@ async def _save_antigravity_credential(
     except Exception as e:
         log.warning(f"创建默认状态记录失败 {email}: {e}")
 
-    # 清理使用过的流程
     _cleanup_auth_flow_server(state)
 
     log.info("Antigravity OAuth认证成功，凭证已保存")
@@ -407,7 +411,7 @@ async def _save_antigravity_credential(
         "credentials": creds_data,
         "email": email,
         "tier": subscription_tier,
-        "auto_detected_project": bool(project_id),
+        "auto_detected_project": bool(project_ok and project_id),
         "storage_backend": database.backend_type,
         "storage_persistent": database.backend_type == "postgresql",
         "storage_warning": _storage_persistence_warning(database.backend_type),
@@ -429,97 +433,81 @@ async def asyncio_complete_auth_flow(
     project_id: Optional[str] = None, user_session: str = None
 ) -> Dict[str, Any]:
     """异步完成认证流程（Antigravity模式）"""
+    state = None
     try:
-        log.info(
-            f"asyncio_complete_auth_flow开始执行: project_id={project_id}, user_session={user_session}"
-        )
+        log.info(f"asyncio_complete_auth_flow开始执行: project_id={project_id}")
 
-        # 查找对应的认证流程
-        state = None
         flow_data = None
+        with _auth_flows_lock:
+            snapshot = list(auth_flows.items())
 
-        log.debug(f"当前所有auth_flows: {list(auth_flows.keys())}")
-
-        # 如果指定了project_id，先尝试匹配指定的项目
         if project_id:
             log.info(f"尝试匹配指定的项目ID: {project_id}")
-            for s, data in auth_flows.items():
+            for s, data in snapshot:
                 if data["project_id"] == project_id:
-                    # 如果指定了用户会话，优先匹配相同会话的流程
                     if user_session and data.get("user_session") == user_session:
                         state = s
-                        flow_data = data
-                        log.info(f"找到匹配的用户会话: {s}")
+                        flow_data = dict(data)
                         break
-                    # 如果没有指定会话，或没找到匹配会话的流程，使用第一个匹配项目ID的
-                    elif not state:
+                    elif not state and not user_session:
                         state = s
-                        flow_data = data
-                        log.info(f"找到匹配的项目ID: {s}")
+                        flow_data = dict(data)
 
-        # 如果没有指定项目ID或没找到匹配的，查找需要自动检测项目ID的流程
         if not state:
             log.info("没有找到指定项目的流程，查找自动检测流程")
-            # 首先尝试找到已完成的流程（有授权码的）
             completed_flows = []
-            for s, data in auth_flows.items():
-                if data.get("auto_project_detection", False):
-                    if user_session and data.get("user_session") == user_session:
-                        if data.get("code"):  # 优先选择已完成的
-                            completed_flows.append((s, data, data.get("created_at", 0)))
+            pending_flows = []
+            for s, data in snapshot:
+                if not data.get("auto_project_detection", False):
+                    continue
+                if user_session and data.get("user_session") != user_session:
+                    continue
+                if data.get("code") or data.get("error"):
+                    completed_flows.append((s, dict(data), data.get("created_at", 0)))
+                else:
+                    pending_flows.append((s, dict(data), data.get("created_at", 0)))
 
-            # 如果有已完成的流程，选择最新的
             if completed_flows:
-                completed_flows.sort(key=lambda x: x[2], reverse=True)  # 按时间倒序
+                completed_flows.sort(key=lambda x: x[2], reverse=True)
                 state, flow_data, _ = completed_flows[0]
-                log.info(f"找到已完成的最新认证流程: {state}")
-            else:
-                # 如果没有已完成的，找最新的未完成流程
-                pending_flows = []
-                for s, data in auth_flows.items():
-                    if data.get("auto_project_detection", False):
-                        if user_session and data.get("user_session") == user_session:
-                            pending_flows.append((s, data, data.get("created_at", 0)))
-                        elif not user_session:
-                            pending_flows.append((s, data, data.get("created_at", 0)))
-
-                if pending_flows:
-                    pending_flows.sort(key=lambda x: x[2], reverse=True)  # 按时间倒序
-                    state, flow_data, _ = pending_flows[0]
-                    log.info(f"找到最新的待完成认证流程: {state}")
+            elif pending_flows:
+                pending_flows.sort(key=lambda x: x[2], reverse=True)
+                state, flow_data, _ = pending_flows[0]
 
         if not state or not flow_data:
-            log.error(f"未找到认证流程: state={state}, flow_data存在={bool(flow_data)}")
-            log.debug(f"当前所有flow_data: {list(auth_flows.keys())}")
+            log.error("未找到对应的认证流程")
             return {"success": False, "error": "未找到对应的认证流程，请先点击获取认证链接"}
 
-        log.info(f"找到认证流程: state={state}")
+        log.info(f"找到认证流程: state={_mask_state(state)}")
 
-        # 检查是否已经有授权码
-        log.info("开始检查OAuth授权码...")
-        max_wait_time = 60  # 最多等待60秒
-        wait_interval = 1  # 每秒检查一次
+        max_wait_time = 60
+        wait_interval = 1
         waited = 0
 
         while waited < max_wait_time:
+            with _auth_flows_lock:
+                current = auth_flows.get(state)
+                if current is None:
+                    return {"success": False, "error": "认证流程已过期或被清理，请重新发起认证"}
+                flow_data = dict(current)
+
+            if flow_data.get("error"):
+                _cleanup_auth_flow_server(state)
+                return {"success": False, "error": f"OAuth 授权失败: {flow_data['error']}"}
+
             if flow_data.get("code"):
                 log.info(f"检测到OAuth授权码，开始处理凭证 (等待时间: {waited}秒)")
                 break
 
-            # 每5秒输出一次提示
             if waited % 5 == 0 and waited > 0:
                 log.info(f"仍在等待OAuth授权... ({waited}/{max_wait_time}秒)")
 
-            # 异步等待
             await asyncio.sleep(wait_interval)
             waited += wait_interval
 
-            # 刷新flow_data引用，因为可能被回调更新了
-            if state in auth_flows:
-                flow_data = auth_flows[state]
-
         if not flow_data.get("code"):
             log.error(f"等待OAuth回调超时，等待了{waited}秒")
+            _cleanup_auth_flow_server(state)
             return {
                 "success": False,
                 "error": "等待OAuth回调超时，请确保完成了浏览器中的认证并看到成功页面",
@@ -528,72 +516,77 @@ async def asyncio_complete_auth_flow(
         flow = flow_data["flow"]
         auth_code = flow_data["code"]
 
-        log.info(f"开始使用授权码获取凭证: code={'***' + auth_code[-4:] if auth_code else 'None'}")
+        log.info("开始使用授权码换取凭证")
 
-        # 使用认证代码获取凭证
         with _patch_oauthlib_validation():
             try:
-                log.info("调用flow.exchange_code...")
                 credentials = await flow.exchange_code(auth_code)
-                log.info(
-                    f"成功获取凭证，token前缀: {credentials.access_token[:20] if credentials.access_token else 'None'}..."
-                )
-
-                # Antigravity模式：获取project_id并保存凭证
+                log.info("成功获取访问令牌")
                 return await _save_antigravity_credential(credentials, state, flow_data)
-
             except Exception as e:
+                _cleanup_auth_flow_server(state)
                 log.error(f"获取凭证失败: {e}")
                 return {"success": False, "error": f"获取凭证失败: {str(e)}"}
 
     except Exception as e:
+        if state:
+            _cleanup_auth_flow_server(state)
         log.error(f"异步完成认证流程失败: {e}")
         return {"success": False, "error": str(e)}
 
 
 async def complete_auth_flow_from_callback_url(
-    callback_url: str, project_id: Optional[str] = None
+    callback_url: str,
+    project_id: Optional[str] = None,
+    user_session: Optional[str] = None,
 ) -> Dict[str, Any]:
     """从回调URL直接完成认证流程，无需启动本地服务器（Antigravity模式）"""
+    state = None
     try:
-        log.info(f"开始从回调URL完成认证: {callback_url}")
-
-        # 解析回调URL
         parsed_url = urlparse(callback_url)
         query_params = parse_qs(parsed_url.query)
 
-        # 验证必要参数
+        if "error" in query_params:
+            err = query_params["error"][0]
+            desc = query_params.get("error_description", [""])[0]
+            return {"success": False, "error": f"OAuth 授权失败: {err} {desc}".strip()}
+
         if "state" not in query_params or "code" not in query_params:
             return {"success": False, "error": "回调URL缺少必要参数 (state 或 code)"}
 
         state = query_params["state"][0]
         code = query_params["code"][0]
 
-        log.info(f"从URL解析到: state={state}, code=xxx...")
+        log.info(f"从回调URL解析到OAuth参数: state={_mask_state(state)}")
 
-        # 检查是否有对应的认证流程
-        if state not in auth_flows:
+        with _auth_flows_lock:
+            raw_flow = auth_flows.get(state)
+            flow_data = dict(raw_flow) if raw_flow else None
+
+        if not flow_data:
             return {
                 "success": False,
-                "error": f"未找到对应的认证流程，请先启动认证 (state: {state})",
+                "error": "未找到对应的认证流程，请先启动认证",
             }
 
-        flow_data = auth_flows[state]
+        expected_session = flow_data.get("user_session")
+        if user_session and expected_session and expected_session != user_session:
+            return {
+                "success": False,
+                "error": "认证流程会话不匹配，请重新启动认证",
+            }
+
         flow = flow_data["flow"]
 
-        log.info(f"使用redirect_uri: {flow.redirect_uri}")
-
-        try:
-            # 使用authorization code获取token
-            credentials = await flow.exchange_code(code)
-            log.info("成功获取访问令牌")
-
-            # Antigravity模式：获取project_id并保存凭证
-            return await _save_antigravity_credential(credentials, state, flow_data)
-
-        except Exception as e:
-            log.error(f"从回调URL获取凭证失败: {e}")
-            return {"success": False, "error": f"获取凭证失败: {str(e)}"}
+        with _patch_oauthlib_validation():
+            try:
+                credentials = await flow.exchange_code(code)
+                log.info("成功获取访问令牌")
+                return await _save_antigravity_credential(credentials, state, flow_data)
+            except Exception as e:
+                _cleanup_auth_flow_server(state)
+                log.error(f"从回调URL获取凭证失败: {e}")
+                return {"success": False, "error": f"获取凭证失败: {str(e)}"}
 
     except Exception as e:
         log.error(f"从回调URL完成认证流程失败: {e}")

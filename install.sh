@@ -243,7 +243,7 @@ else
         rm -rf ./agy2api
     fi
     
-    if ! git clone https://github.com/zhu748/agy2api.git; then
+    if ! git clone https://github.com/zhu748/lauagy.git; then
         log_error "Failed to clone repository"
         exit 1
     fi

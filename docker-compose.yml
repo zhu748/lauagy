@@ -1,12 +1,14 @@
-version: '3.8'
-
 services:
   agy2api:
     # 原作者镜像已下线，改为从本地 Dockerfile 构建
     build: .
     container_name: agy2api
     restart: unless-stopped
+    # 需访问宿主机代理时使用 host 模式；常规部署可改为 ports: ["7861:7861"]
     network_mode: host
+    # 如需加载完整环境变量，可取消注释:
+    # env_file:
+    #   - .env
     environment:
       # 密码配置（分离密码）
       - API_PASSWORD=${API_PASSWORD:-your_api_password}

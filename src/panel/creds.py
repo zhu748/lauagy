@@ -7,9 +7,12 @@
 import asyncio
 import io
 import json
+import re
+import time
 import zipfile
 from typing import Any, Dict, List
 
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Response
 from fastapi.responses import JSONResponse
 
@@ -34,14 +37,29 @@ from src.api.antigravity import fetch_quota_info, build_antigravity_headers
 from src.httpx_client import post_async
 from src.google_oauth_api import (
     Credentials,
-    fetch_project_id_and_tier,
+    TokenError,
+    fetch_project_id_and_tier_with_status,
     get_user_email,
 )
-from config import get_antigravity_api_url
+from src.upstream_errors import classify_upstream_error
+from config import get_antigravity_api_url, get_antigravity_test_model
 
 
 # 创建路由器
 router = APIRouter(prefix="/creds", tags=["credentials"])
+
+_MAX_ZIP_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+_MAX_JSON_FILE_BYTES = 1 * 1024 * 1024    # 1 MB
+_MAX_ZIP_ENTRIES = 500
+_UPLOAD_CONCURRENCY = 10
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._@-]+")
+_FALLBACK_TEST_MODELS = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+_TEST_TIMEOUT = httpx.Timeout(connect=15.0, read=30.0, write=15.0, pool=15.0)
+
+
+def _safe_export_filename(email: str) -> str:
+    cleaned = _SAFE_FILENAME_RE.sub("_", (email or "credential").strip()).strip("._")
+    return f"{cleaned or 'credential'}.json"
 
 
 # =============================================================================
@@ -102,6 +120,8 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
         if not email:
             try:
                 email = await get_user_email(creds)
+                if email:
+                    email = email.strip().lower()
             except Exception as e:
                 log.warning(f"自动获取邮箱失败: {e}")
         if not email:
@@ -111,7 +131,7 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
         if not project_id or not tier:
             try:
                 api_base_url = await get_antigravity_api_url()
-                fetched_project, fetched_tier = await fetch_project_id_and_tier(
+                fetched_project, fetched_tier, _, _ = await fetch_project_id_and_tier_with_status(
                     access_token=creds.access_token,
                     user_agent=get_antigravity_user_agent(),
                     api_base_url=api_base_url,
@@ -130,12 +150,12 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
 
         credential_data = {
             "access_token": creds.access_token,
-            "refresh_token": refresh_token,
+            "refresh_token": creds.refresh_token or refresh_token,
             "client_id": ANTIGRAVITY_CLIENT_ID,
             "client_secret": ANTIGRAVITY_CLIENT_SECRET,
             "project_id": project_id,
             "expiry": creds.expires_at.isoformat() if creds.expires_at else "",
-            "tier": tier,
+            "tier": tier or "free",
         }
 
         stored = await add_credential(email, credential_data)
@@ -149,7 +169,7 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "status": "success",
             "email": email,
-            "tier": tier,
+            "tier": credential_data["tier"],
             "message": "导入成功",
         }
 
@@ -163,26 +183,48 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def extract_json_files_from_zip(zip_file: UploadFile) -> List[dict]:
-    """从ZIP文件中提取JSON文件"""
+    """从ZIP文件中提取JSON文件（限制大小与条目数防止 ZIP 炸弹/OOM）"""
     try:
-        zip_content = await zip_file.read()
+        chunks = []
+        total_read = 0
+        while True:
+            chunk = await zip_file.read(65536)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > _MAX_ZIP_UPLOAD_BYTES:
+                raise HTTPException(status_code=400, detail="ZIP 文件过大（上限 20MB）")
+            chunks.append(chunk)
+        zip_content = b"".join(chunks)
         files_data = []
 
         with zipfile.ZipFile(io.BytesIO(zip_content), "r") as zip_ref:
             file_list = zip_ref.namelist()
             json_files = [
-                f for f in file_list if f.endswith(".json") and not f.startswith("__MACOSX/")
+                f for f in file_list if f.lower().endswith(".json") and not f.startswith("__MACOSX/")
             ]
 
             if not json_files:
                 raise HTTPException(status_code=400, detail="ZIP文件中没有找到JSON文件")
+            if len(json_files) > _MAX_ZIP_ENTRIES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"ZIP 内 JSON 文件数量过多（上限 {_MAX_ZIP_ENTRIES} 个）",
+                )
 
             log.info(f"从ZIP文件 {zip_file.filename} 中找到 {len(json_files)} 个JSON文件")
 
             for json_filename in json_files:
                 try:
+                    info = zip_ref.getinfo(json_filename)
+                    if info.file_size > _MAX_JSON_FILE_BYTES:
+                        log.warning(f"跳过超过 1MB 的文件: {json_filename}")
+                        continue
                     with zip_ref.open(json_filename) as json_file:
-                        content = json_file.read()
+                        content = json_file.read(_MAX_JSON_FILE_BYTES + 1)
+                        if len(content) > _MAX_JSON_FILE_BYTES:
+                            log.warning(f"跳过实际解压超过 1MB 的文件: {json_filename}")
+                            continue
 
                         try:
                             content_str = content.decode("utf-8")
@@ -209,7 +251,7 @@ async def extract_json_files_from_zip(zip_file: UploadFile) -> List[dict]:
         raise HTTPException(status_code=500, detail=f"处理ZIP文件失败: {str(e)}")
 
 
-async def upload_credentials_common( files: List[UploadFile] ) -> JSONResponse:
+async def upload_credentials_common(files: List[UploadFile]) -> JSONResponse:
     """批量导入凭证文件（规范 JSON：refresh_token 必填，access_token/expiry/email/tier/project_id 可选）"""
 
     if not files:
@@ -222,17 +264,23 @@ async def upload_credentials_common( files: List[UploadFile] ) -> JSONResponse:
 
     files_data = []
     for file in files:
-        if file.filename.endswith(".zip"):
+        filename = (file.filename or "").strip()
+        lower_name = filename.lower()
+        if lower_name.endswith(".zip"):
             zip_files_data = await extract_json_files_from_zip(file)
             files_data.extend(zip_files_data)
-            log.info(f"从ZIP文件 {file.filename} 中提取了 {len(zip_files_data)} 个JSON文件")
+            log.info(f"从ZIP文件 {filename} 中提取了 {len(zip_files_data)} 个JSON文件")
 
-        elif file.filename.endswith(".json"):
+        elif lower_name.endswith(".json"):
             content_chunks = []
+            total_read = 0
             while True:
                 chunk = await file.read(8192)
                 if not chunk:
                     break
+                total_read += len(chunk)
+                if total_read > _MAX_JSON_FILE_BYTES:
+                    raise HTTPException(status_code=400, detail=f"文件 {filename} 过大（上限 1MB）")
                 content_chunks.append(chunk)
 
             content = b"".join(content_chunks)
@@ -240,23 +288,19 @@ async def upload_credentials_common( files: List[UploadFile] ) -> JSONResponse:
                 content_str = content.decode("utf-8")
             except UnicodeDecodeError:
                 raise HTTPException(
-                    status_code=400, detail=f"文件 {file.filename} 编码格式不支持"
+                    status_code=400, detail=f"文件 {filename} 编码格式不支持"
                 )
 
-            files_data.append({"filename": file.filename, "content": content_str})
+            files_data.append({"filename": filename or "credential.json", "content": content_str})
         else:
             raise HTTPException(
-                status_code=400, detail=f"文件 {file.filename} 格式不支持，只支持JSON和ZIP文件"
+                status_code=400, detail=f"文件 {filename or '(未命名)'} 格式不支持，只支持JSON和ZIP文件"
             )
 
-    batch_size = 100
-    all_results = []
-    total_success = 0
+    semaphore = asyncio.Semaphore(_UPLOAD_CONCURRENCY)
 
-    for i in range(0, len(files_data), batch_size):
-        batch_files = files_data[i : i + batch_size]
-
-        async def process_single_file(file_data):
+    async def process_single_file(file_data):
+        async with semaphore:
             try:
                 data = json.loads(file_data["content"])
                 if not isinstance(data, dict):
@@ -281,33 +325,29 @@ async def upload_credentials_common( files: List[UploadFile] ) -> JSONResponse:
                     "message": f"处理失败: {str(e)[:200]}",
                 }
 
-        log.info(f"开始并发处理 {len(batch_files)} 个凭证...")
-        concurrent_tasks = [process_single_file(file_data) for file_data in batch_files]
-        batch_results = await asyncio.gather(*concurrent_tasks, return_exceptions=True)
+    log.info(f"开始并发处理 {len(files_data)} 个凭证（并发度={_UPLOAD_CONCURRENCY}）...")
+    batch_results = await asyncio.gather(
+        *(process_single_file(file_data) for file_data in files_data),
+        return_exceptions=True,
+    )
 
-        batch_uploaded_count = 0
-        for result in batch_results:
-            if isinstance(result, Exception):
-                all_results.append(
-                    {
-                        "filename": "unknown",
-                        "status": "error",
-                        "message": f"处理异常: {str(result)[:200]}",
-                    }
-                )
-            else:
-                all_results.append(result)
-                if result["status"] == "success":
-                    batch_uploaded_count += 1
+    all_results = []
+    total_success = 0
+    for file_data, result in zip(files_data, batch_results):
+        if isinstance(result, Exception):
+            all_results.append(
+                {
+                    "filename": file_data["filename"],
+                    "status": "error",
+                    "message": f"处理异常: {str(result)[:200]}",
+                }
+            )
+        else:
+            all_results.append(result)
+            if result["status"] == "success":
+                total_success += 1
 
-        total_success += batch_uploaded_count
-
-        batch_num = (i // batch_size) + 1
-        total_batches = (len(files_data) + batch_size - 1) // batch_size
-        log.info(
-            f"批次 {batch_num}/{total_batches} 完成: 成功 "
-            f"{batch_uploaded_count}/{len(batch_files)} 个凭证"
-        )
+    log.info(f"批量导入完成: 成功 {total_success}/{len(files_data)} 个凭证")
 
     return JSONResponse(
         content={
@@ -360,7 +400,6 @@ async def download_all_creds_common() -> Response:
     zip_filename = "antigravity_credentials.zip"
 
     database = await get_database()
-    # 单次查询取出全部导出字段（此前逐凭证 2 次查询，N 个凭证 = 2N 次会话开销）
     export_items = await database.get_all_credentials_export()
 
     if not export_items:
@@ -375,7 +414,7 @@ async def download_all_creds_common() -> Response:
         for item in export_items:
             try:
                 content = json.dumps(item, ensure_ascii=False, indent=2)
-                zip_file.writestr(f"{item['email']}.json", content)
+                zip_file.writestr(_safe_export_filename(item["email"]), content)
                 success_count += 1
             except Exception as e:
                 log.warning(f"导出凭证 {item.get('email')} 时出错: {e}")
@@ -392,7 +431,7 @@ async def download_all_creds_common() -> Response:
 
 
 async def verify_credential_project_common(email: str) -> JSONResponse:
-    """验证并重新获取凭证的 project id / tier"""
+    """验证并重新获取凭证的 project id / tier（仅在 loadCodeAssist 真实成功时解除禁用与清错）"""
 
     database = await get_database()
 
@@ -401,7 +440,6 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         raise HTTPException(status_code=404, detail="凭证不存在")
 
     credentials = Credentials.from_dict(credential_data)
-
     token_refreshed = await credentials.refresh_if_needed()
 
     if token_refreshed:
@@ -409,35 +447,42 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         credential_data = credentials.to_dict()
         await database.store_credential(email, credential_data)
 
-    # 重新获取 project id / tier
     api_base_url = await get_antigravity_api_url()
-    project_id, subscription_tier = await fetch_project_id_and_tier(
+    project_id, subscription_tier, ok, error_summary = await fetch_project_id_and_tier_with_status(
         access_token=credentials.access_token,
         user_agent=get_antigravity_user_agent(),
         api_base_url=api_base_url,
     )
 
-    # project_id 获取失败时回退，避免空值入库
-    if not project_id:
-        log.warning(f"校验凭证 {email}: project_id 获取失败，使用回退值 aicode-consumers")
-        project_id = "aicode-consumers"
+    if not ok:
+        log.warning(f"检验凭证失败 {email}: {error_summary}")
+        return JSONResponse(
+            status_code=502,
+            content={
+                "success": False,
+                "email": email,
+                "project_id": credential_data.get("project_id", ""),
+                "message": f"检验失败: {error_summary or 'loadCodeAssist 调用失败'}",
+                "error": error_summary or "loadCodeAssist 调用失败",
+            },
+        )
 
-    # tier 获取失败时保留数据库原值，不覆盖为 None
+    old_state = await database.get_credential_state(email)
     if not subscription_tier:
-        old_state = await database.get_credential_state(email)
-        subscription_tier = old_state.get("tier") or "pro"
-        log.warning(f"校验凭证 {email}: tier 获取失败，保留原值 {subscription_tier}")
+        subscription_tier = old_state.get("tier") or ""
+        log.warning(f"校验凭证 {email}: tier 获取失败，保留原值 {subscription_tier or '未知'}")
 
     credential_data["project_id"] = project_id
-
     await database.store_credential(email, credential_data)
 
-    state_update = {
+    state_update: Dict[str, Any] = {
         "disabled": False,
         "error_codes": [],
-        "tier": subscription_tier,
+        "error_messages": {},
         "project_id": project_id,
     }
+    if subscription_tier:
+        state_update["tier"] = subscription_tier
 
     await database.update_credential_state(email, state_update)
 
@@ -448,7 +493,7 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         "email": email,
         "project_id": project_id,
         "subscription_tier": subscription_tier,
-        "message": "检验成功！已解除禁用状态并清除错误码",
+        "message": "检验成功！已解除禁用状态并清除错误信息",
     })
 
 
@@ -458,7 +503,8 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
 
 
 @router.post("/upload")
-async def upload_credentials( files: List[UploadFile] = File(...),
+async def upload_credentials(
+    files: List[UploadFile] = File(...),
     token: str = Depends(verify_panel_token),
 ):
     """批量导入凭证文件（规范 JSON / ZIP）"""
@@ -556,24 +602,25 @@ async def creds_batch_action(
         for email in emails:
             try:
                 if action == "enable":
-                    await set_cred_disabled(email, False)
-                    success_count += 1
+                    if await set_cred_disabled(email, False):
+                        success_count += 1
+                    else:
+                        errors.append(f"{email}: 启用失败（可能不存在）")
                 elif action == "disable":
-                    await set_cred_disabled(email, True)
-                    success_count += 1
+                    if await set_cred_disabled(email, True):
+                        success_count += 1
+                    else:
+                        errors.append(f"{email}: 禁用失败（可能不存在）")
                 elif action == "delete":
                     if await remove_credential(email):
                         success_count += 1
                     else:
                         errors.append(f"{email}: 删除失败")
-                        continue
                 else:
                     errors.append(f"{email}: 无效的操作类型")
-                    continue
             except Exception as e:
                 log.error(f"处理 {email} 时出错: {e}")
                 errors.append(f"{email}: 处理失败 - {str(e)}")
-                continue
 
         result_message = f"批量操作完成：成功处理 {success_count}/{len(emails)} 个凭证"
         if errors:
@@ -612,16 +659,17 @@ async def export_credential(
             "access_token": cred.get("access_token", ""),
             "expiry": cred.get("expiry", ""),
             "email": email,
-            "tier": state.get("tier", "pro"),
+            "tier": state.get("tier", ""),
             "project_id": cred.get("project_id", ""),
         }
 
         content = json.dumps(export_data, ensure_ascii=False, indent=2)
+        safe_name = _safe_export_filename(email)
 
         return Response(
             content=content,
             media_type="application/json",
-            headers={"Content-Disposition": f'attachment; filename="{email}.json"'},
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
         )
 
     except HTTPException:
@@ -648,7 +696,7 @@ async def download_all_creds(
 async def verify_credential_project(
     email: str,
     token: str = Depends(verify_panel_token)):
-    """检验凭证（重新获取 Project ID / Tier，可修复 403）"""
+    """检验凭证（重新获取 Project ID / Tier，真实成功时才清错并解除禁用）"""
     try:
         return await verify_credential_project_common(email)
     except HTTPException:
@@ -688,12 +736,11 @@ async def get_credential_quota(
             raise HTTPException(status_code=404, detail="凭证不存在")
 
         creds = Credentials.from_dict(credential_data)
+        token_refreshed = await creds.refresh_if_needed()
 
-        await creds.refresh_if_needed()
-
-        updated_data = creds.to_dict()
-        if updated_data != credential_data:
+        if token_refreshed:
             log.info(f"Token已自动刷新: {email}")
+            updated_data = creds.to_dict()
             await database.store_credential(email, updated_data)
             credential_data = updated_data
 
@@ -714,17 +761,26 @@ async def get_credential_quota(
                     result[extra_key] = quota_info[extra_key]
             return JSONResponse(content=result)
         else:
+            upstream_status = quota_info.get("status_code")
+            http_status = upstream_status if isinstance(upstream_status, int) and 400 <= upstream_status <= 599 else 502
             return JSONResponse(
-                status_code=400,
+                status_code=http_status,
                 content={
                     "success": False,
                     "email": email,
-                    "error": quota_info.get("error", "未知错误")
+                    "status_code": upstream_status,
+                    "error": quota_info.get("error", "未知错误"),
+                    "error_type": quota_info.get("error_type"),
                 }
             )
 
     except HTTPException:
         raise
+    except TokenError as e:
+        return JSONResponse(
+            status_code=e.status_code if e.status_code and 400 <= e.status_code <= 599 else 401,
+            content={"success": False, "email": email, "error": str(e)},
+        )
     except Exception as e:
         log.error(f"获取凭证额度失败 {email}: {e}")
         raise HTTPException(status_code=500, detail=f"获取额度失败: {str(e)}")
@@ -739,9 +795,9 @@ async def test_credential(
     测试凭证是否可用
 
     Returns:
-        - 200: 凭证可用
-        - 429: 凭证被限流但有效
-        - 其他: 凭证失败（返回实际错误码）
+        - 200 (success=True, rate_limited=False): 凭证可用
+        - 200 (success=True, rate_limited=True, status_code=429): 凭证有效但当前被限流
+        - 其他: 凭证失败（返回实际错误码与结构化错误摘要）
     """
     try:
         database = await get_database()
@@ -766,72 +822,120 @@ async def test_credential(
         if not project_id:
             raise HTTPException(status_code=400, detail="凭证中没有项目ID")
 
-        test_model = "gemini-2.5-flash-lite"
+        configured_model = await get_antigravity_test_model()
+        models_to_try: List[str] = [configured_model]
+        for fallback in _FALLBACK_TEST_MODELS:
+            if fallback not in models_to_try:
+                models_to_try.append(fallback)
 
-        api_base_url = await get_antigravity_api_url()
+        api_base_url = (await get_antigravity_api_url()).rstrip("/")
         headers = build_antigravity_headers(access_token)
 
-        response = await post_async(
-            url=f"{api_base_url}/v1internal:generateContent",
-            json={
-                "model": test_model,
-                "project": project_id,
-                "request": {
-                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
-                }
-            },
-            headers=headers,
-            timeout=30.0
-        )
+        response = None
+        used_model = configured_model
+        for idx, test_model in enumerate(models_to_try):
+            used_model = test_model
+            response = await post_async(
+                url=f"{api_base_url}/v1internal:generateContent",
+                json={
+                    "model": test_model,
+                    "project": project_id,
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+                    }
+                },
+                headers=headers,
+                timeout=_TEST_TIMEOUT,
+            )
+            # 仅当模型不存在(404)且还有备选测试模型时回退重试
+            if response.status_code == 404 and idx + 1 < len(models_to_try):
+                log.warning(f"测试模型 {test_model} 返回 404，尝试备选模型 {models_to_try[idx + 1]}")
+                continue
+            break
 
         status_code = response.status_code
 
         if status_code == 200 or status_code == 429:
-            log.info(f"凭证测试成功: {email} (status={status_code})")
+            rate_limited = status_code == 429
+            log.info(f"凭证测试成功: {email} (status={status_code}, model={used_model})")
             if status_code == 200:
                 await database.update_credential_state(email, {
                     "error_codes": [],
-                    "error_messages": {}
+                    "error_messages": {},
+                    "last_success": time.time(),
                 })
 
             return JSONResponse(
-                status_code=status_code,
+                status_code=200,
                 content={
                     "success": True,
+                    "rate_limited": rate_limited,
                     "status_code": status_code,
-                    "message": "测试成功",
-                    "email": email
+                    "model": used_model,
+                    "message": "凭证有效（当前触发限流 HTTP 429）" if rate_limited else "测试成功",
+                    "email": email,
                 }
             )
-        else:
-            log.warning(f"凭证测试失败: {email} (status={status_code})")
-            try:
-                error_text = response.text if hasattr(response, "text") else ""
-                error_codes = [status_code]
-                error_messages = {str(status_code): error_text if error_text else f"HTTP {status_code}"}
-
-                await database.update_credential_state(email, {
-                    "error_codes": error_codes,
-                    "error_messages": error_messages
-                })
-            except Exception as e:
-                log.error(f"保存测试错误信息失败: {e}")
 
         error_text = response.text if hasattr(response, "text") else ""
+        classified = classify_upstream_error(status_code, error_text, dict(response.headers))
+        log.warning(
+            f"凭证测试失败: {email} (status={status_code}, category={classified['category']}): "
+            f"{classified['summary']}"
+        )
+        try:
+            await database.update_credential_state(email, {
+                "error_codes": [status_code],
+                "error_messages": {str(status_code): classified["stored_body"] or f"HTTP {status_code}"},
+            })
+        except Exception as e:
+            log.error(f"保存测试错误信息失败: {e}")
 
         return JSONResponse(
             status_code=status_code,
             content={
                 "success": False,
                 "status_code": status_code,
-                "message": f"测试失败: HTTP {status_code}",
-                "error": error_text,
-                "email": email
+                "model": used_model,
+                "error_type": classified["category"],
+                "error_reason": classified["reason"],
+                "is_html": classified["is_html"],
+                "message": f"测试失败: HTTP {status_code} - {classified['summary']}",
+                "error_summary": classified["summary"],
+                "error": classified["stored_body"],
+                "email": email,
             }
         )
 
     except HTTPException:
         raise
+    except TokenError as e:
+        code = e.status_code if e.status_code and 400 <= e.status_code <= 599 else 401
+        return JSONResponse(
+            status_code=code,
+            content={
+                "success": False,
+                "status_code": code,
+                "error_type": "token_error",
+                "message": f"测试失败: {str(e)}",
+                "error_summary": str(e),
+                "error": str(e),
+                "email": email,
+            },
+        )
+    except httpx.TimeoutException:
+        return JSONResponse(
+            status_code=504,
+            content={
+                "success": False,
+                "status_code": 504,
+                "error_type": "timeout",
+                "message": "测试失败: 上游请求超时",
+                "error_summary": "上游请求超时",
+                "error": "上游请求超时",
+                "email": email,
+            },
+        )
     except Exception as e:
         log.error(f"测试凭证失败 {email}: {e}")
         raise HTTPException(status_code=500, detail=f"测试失败: {str(e)}")

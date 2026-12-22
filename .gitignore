@@ -1,7 +1,6 @@
 # Credential files - should never be committed
 *.json
 !package.json
-!package-lock.json
 !tsconfig.json
 *.toml
 !pyproject.toml

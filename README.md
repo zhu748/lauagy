@@ -46,7 +46,7 @@
 
 **初始安装**
 ```bash
-git clone https://github.com/zhu748/agy2api.git
+git clone https://github.com/zhu748/lauagy.git
 cd agy2api
 bash termux-install.sh
 ```
@@ -74,7 +74,7 @@ agyapi logs       # 最近 30 行日志
 
 **初始安装**
 ```powershell
-iex (iwr "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.ps1" -UseBasicParsing).Content
+iex (iwr "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.ps1" -UseBasicParsing).Content
 ```
 
 **重启服务**
@@ -84,7 +84,7 @@ iex (iwr "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/ins
 
 **初始安装**
 ```bash
-curl -o install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
+curl -o install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
 ```
 
 **重启服务**
@@ -97,7 +97,7 @@ bash start.sh
 
 **初始安装**
 ```bash
-curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
+curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
 ```
 
 **重启服务**
@@ -402,9 +402,9 @@ for part in response.candidates[0].content.parts:
 
 ```bash
 cd frontend
-npm install
+pnpm install
 npm run dev     # 开发模式，端口 3000，代理后端 API
-npm run build    # 构建到 dist/（生产模式使用）
+pnpm build    # 构建到 dist/（生产模式使用）
 ```
 
 后端直接托管 `dist/` 下编译后的静态文件，无需 Node.js 运行时。

@@ -247,7 +247,7 @@ def _clean_schema_for_claude(schema: Any, root_schema: Optional[Dict[str, Any]] 
     schema_id = id(schema)
     if schema_id in visited:
         return schema
-    visited.add(schema_id)
+    visited = visited | {schema_id}
 
     # 创建副本避免修改原对象
     result = {}
@@ -399,7 +399,7 @@ def _clean_schema_for_gemini(schema: Any, root_schema: Optional[Dict[str, Any]] 
     schema_id = id(schema)
     if schema_id in visited:
         return schema
-    visited.add(schema_id)
+    visited = visited | {schema_id}
     
     # 创建副本避免修改原对象
     result = {}
@@ -414,7 +414,7 @@ def _clean_schema_for_gemini(schema: Any, root_schema: Optional[Dict[str, Any]] 
             if resolved_id in visited:
                 return {"type": "OBJECT", "description": "(circular reference)"}
             
-            visited.add(resolved_id)
+            visited = visited | {resolved_id}
             # 合并解析后的 schema
             merged = dict(resolved)
             
@@ -621,7 +621,7 @@ def _clean_schema_for_parameters_json_schema(
     schema_id = id(schema)
     if schema_id in visited:
         return {"type": "object", "description": "(circular reference)"}
-    visited.add(schema_id)
+    visited = visited | {schema_id}
 
     result: Dict[str, Any]
 
@@ -977,35 +977,7 @@ def convert_tool_choice_to_tool_config(
 
 
 def _reverse_transform_value(value: Any) -> Any:
-    """
-    将值转换回原始类型（Gemini 可能将所有值转为字符串）
-
-    仅处理 Gemini 在工具参数中常见的布尔/空值字符串化情况，
-    不再对数字字符串做启发式转换，避免把 schema 声明为 string
-    的参数错误还原成 integer。
-    
-    参考 worker.mjs 的 reverseTransformValue
-    
-    Args:
-        value: 要转换的值
-        
-    Returns:
-        转换后的值
-    """
-    if not isinstance(value, str):
-        return value
-    
-    # 布尔值
-    if value == 'true':
-        return True
-    if value == 'false':
-        return False
-    
-    # null
-    if value == 'null':
-        return None
-    
-    # 其他情况保持字符串
+    """保留原始参数值，避免误把合法字符串 'true'/'false'/'null' 强制转换类型。"""
     return value
 
 
@@ -1070,7 +1042,7 @@ def extract_tool_calls_from_parts(
                 "type": "function",
                 "function": {
                     "name": function_call.get("name", "nameless_function"),
-                    "arguments": json.dumps(args),
+                    "arguments": json.dumps(args, ensure_ascii=False),
                 },
             }
             # 流式响应需要 index 字段
@@ -1080,9 +1052,10 @@ def extract_tool_calls_from_parts(
 
         # 提取文本内容（排除 thinking tokens）
         elif "text" in part and not part.get("thought", False):
-            text = part["text"]
+            text = part.get("text")
             if (
-                is_skip_thought_signature_placeholder(part)
+                not isinstance(text, str)
+                or is_skip_thought_signature_placeholder(part)
                 or is_internal_placeholder_text(text)
             ):
                 continue
@@ -1500,22 +1473,30 @@ def convert_gemini_to_openai_response(
         except Exception:
             return {"error": "Invalid response format"}
 
+    if not isinstance(gemini_response, dict):
+        return {"error": "Invalid response format"}
+
     # 处理 Antigravity 的 response 包装格式
-    if "response" in gemini_response:
+    if "response" in gemini_response and isinstance(gemini_response["response"], dict):
         gemini_response = gemini_response["response"]
 
     # 转换为 OpenAI 格式
     choices = []
 
-    for candidate in gemini_response.get("candidates", []):
-        role = candidate.get("content", {}).get("role", "assistant")
+    for candidate in gemini_response.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        content_obj = candidate.get("content") or {}
+        if not isinstance(content_obj, dict):
+            content_obj = {}
+        role = content_obj.get("role", "assistant")
 
         # 将Gemini角色映射回OpenAI角色
         if role == "model":
             role = "assistant"
 
         # 提取并分离thinking tokens和常规内容
-        parts = candidate.get("content", {}).get("parts", [])
+        parts = [p for p in (content_obj.get("parts") or []) if isinstance(p, dict)]
 
         # 提取工具调用和文本内容
         tool_calls, text_content = extract_tool_calls_from_parts(parts)
@@ -1523,45 +1504,36 @@ def convert_gemini_to_openai_response(
         # 提取多种类型的内容
         content_parts = []
         reasoning_parts = []
-        
+
         for part in parts:
-            # 处理 executableCode（代码生成）
-            if "executableCode" in part:
+            if "executableCode" in part and isinstance(part["executableCode"], dict):
                 exec_code = part["executableCode"]
-                lang = exec_code.get("language", "python").lower()
+                lang = str(exec_code.get("language", "python")).lower()
                 code = exec_code.get("code", "")
-                # 添加代码块（前后加换行符确保 Markdown 渲染正确）
                 content_parts.append(f"\n```{lang}\n{code}\n```\n")
-            
-            # 处理 codeExecutionResult（代码执行结果）
-            elif "codeExecutionResult" in part:
+
+            elif "codeExecutionResult" in part and isinstance(part["codeExecutionResult"], dict):
                 result = part["codeExecutionResult"]
                 outcome = result.get("outcome")
                 output = result.get("output", "")
-                
                 if output:
                     label = "output" if outcome == "OUTCOME_OK" else "error"
                     content_parts.append(f"\n```{label}\n{output}\n```\n")
-            
-            # 处理 thought（思考内容）
+
             elif (
                 part.get("thought", False)
-                and "text" in part
+                and isinstance(part.get("text"), str)
                 and not is_skip_thought_signature_placeholder(part)
             ):
                 reasoning_parts.append(part["text"])
-            
-            # 处理普通文本（非思考内容）
+
             elif "text" in part and not part.get("thought", False):
-                # 这部分已经在 extract_tool_calls_from_parts 中处理
                 pass
-            
-            # 处理 inlineData（图片）
-            elif "inlineData" in part:
+
+            elif "inlineData" in part and isinstance(part["inlineData"], dict):
                 inline_data = part["inlineData"]
                 mime_type = inline_data.get("mimeType", "image/png")
                 base64_data = inline_data.get("data", "")
-                # 使用 Markdown 格式
                 content_parts.append(f"![gemini-generated-content](data:{mime_type};base64,{base64_data})")
         
         # 合并所有内容部分
@@ -1673,8 +1645,16 @@ def convert_gemini_to_openai_stream(
         # 解析失败,跳过此块
         return None
 
+    if not isinstance(gemini_chunk, dict):
+        return None
+
+    # 透传上游流内错误块，避免被静默丢弃为 choices: []
+    if "error" in gemini_chunk and "candidates" not in gemini_chunk and "response" not in gemini_chunk:
+        error_payload = {"error": gemini_chunk["error"]}
+        return f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n"
+
     # 处理 Antigravity 的 response 包装格式
-    if "response" in gemini_chunk:
+    if "response" in gemini_chunk and isinstance(gemini_chunk["response"], dict):
         gemini_response = gemini_chunk["response"]
     else:
         gemini_response = gemini_chunk
@@ -1682,81 +1662,73 @@ def convert_gemini_to_openai_stream(
     # 转换为 OpenAI 流式格式
     choices = []
 
-    for candidate in gemini_response.get("candidates", []):
-        role = candidate.get("content", {}).get("role", "assistant")
+    for candidate in gemini_response.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        content_obj = candidate.get("content") or {}
+        if not isinstance(content_obj, dict):
+            content_obj = {}
+        role = content_obj.get("role", "assistant")
 
         # 将Gemini角色映射回OpenAI角色
         if role == "model":
             role = "assistant"
 
         # 提取并分离thinking tokens和常规内容
-        parts = candidate.get("content", {}).get("parts", [])
+        parts = [p for p in (content_obj.get("parts") or []) if isinstance(p, dict)]
 
         # 提取工具调用和文本内容 (流式需要 index)
         tool_calls, text_content = extract_tool_calls_from_parts(parts, is_streaming=True)
 
-        # extract_tool_calls_from_parts 给出的 index 是 chunk 内 parts 下标，
-        # 对并行调用恒为 0。改用流内递增序号，客户端才能把它们归并成独立调用。
         if tool_calls:
             for tool_call, stream_index in zip(
                 tool_calls, _next_stream_tool_call_indices(response_id, len(tool_calls))
             ):
                 tool_call["index"] = stream_index
 
-        # 提取多种类型的内容
         content_parts = []
         reasoning_parts = []
-        
+
         for part in parts:
-            # 处理 executableCode（代码生成）
-            if "executableCode" in part:
+            if "executableCode" in part and isinstance(part["executableCode"], dict):
                 exec_code = part["executableCode"]
-                lang = exec_code.get("language", "python").lower()
+                lang = str(exec_code.get("language", "python")).lower()
                 code = exec_code.get("code", "")
                 content_parts.append(f"\n```{lang}\n{code}\n```\n")
-            
-            # 处理 codeExecutionResult（代码执行结果）
-            elif "codeExecutionResult" in part:
+
+            elif "codeExecutionResult" in part and isinstance(part["codeExecutionResult"], dict):
                 result = part["codeExecutionResult"]
                 outcome = result.get("outcome")
                 output = result.get("output", "")
-                
                 if output:
                     label = "output" if outcome == "OUTCOME_OK" else "error"
                     content_parts.append(f"\n```{label}\n{output}\n```\n")
-            
-            # 处理 thought（思考内容）
+
             elif (
                 part.get("thought", False)
-                and "text" in part
+                and isinstance(part.get("text"), str)
                 and not is_skip_thought_signature_placeholder(part)
             ):
                 reasoning_parts.append(part["text"])
-            
-            # 处理普通文本（非思考内容）
+
             elif "text" in part and not part.get("thought", False):
-                # 这部分已经在 extract_tool_calls_from_parts 中处理
                 pass
-            
-            # 处理 inlineData（图片）
-            elif "inlineData" in part:
+
+            elif "inlineData" in part and isinstance(part["inlineData"], dict):
                 inline_data = part["inlineData"]
                 mime_type = inline_data.get("mimeType", "image/png")
                 base64_data = inline_data.get("data", "")
                 content_parts.append(f"![gemini-generated-content](data:{mime_type};base64,{base64_data})")
-        
-        # 合并所有内容部分
+
         if content_parts:
             additional_content = "\n\n".join(content_parts)
             if text_content:
                 text_content = text_content + "\n\n" + additional_content
             else:
                 text_content = additional_content
-        
-        # 合并 reasoning content
+
         reasoning_content = "\n\n".join(reasoning_parts) if reasoning_parts else ""
 
-        # 构建 delta 对象
         delta = {}
 
         if tool_calls:
@@ -1769,21 +1741,12 @@ def convert_gemini_to_openai_stream(
         if reasoning_content:
             delta["reasoning_content"] = reasoning_content
 
-        # 获取 Gemini 的 finishReason
         gemini_finish_reason = candidate.get("finishReason")
-        # 流式响应中，Gemini 仅在最后一个 chunk 设置 finishReason；
-        # 中间 chunk（思考/工具调用）的 finishReason 为 None，此时必须返回 null，
-        # 否则 OpenAI 兼容客户端（如 DeepSeek Harness）会在第一个 chunk 后提前停止，
-        # 导致只输出思考内容或只返回第一个工具调用就结束。
         if gemini_finish_reason:
             finish_reason = _map_finish_reason(gemini_finish_reason)
         else:
             finish_reason = None
-        
-        # 只有在正常停止（STOP）且有工具调用时才设为 tool_calls
-        # 避免在 SAFETY、MAX_TOKENS 等情况下仍然返回 tool_calls 导致循环
-        # 注意: 流式响应中 tool_calls 通常在前序 chunk，收尾 chunk 的 tool_calls 为空，
-        # 需检查当前流 (response_id) 之前是否分配过工具调用序号 (_STREAM_TOOL_INDEX > 0)。
+
         had_tools = bool(tool_calls or _STREAM_TOOL_INDEX.get(response_id, 0) > 0)
         if had_tools and gemini_finish_reason == "STOP":
             finish_reason = "tool_calls"
@@ -1794,14 +1757,11 @@ def convert_gemini_to_openai_stream(
             "finish_reason": finish_reason,
         })
 
-    # 流已收尾，回收该 response_id 占用的工具调用序号
     if any(choice.get("finish_reason") for choice in choices):
         _STREAM_TOOL_INDEX.pop(response_id, None)
 
-    # 转换 usageMetadata (只在流结束时存在)
     usage = _convert_usage_metadata(gemini_response.get("usageMetadata"))
 
-    # 构建 OpenAI 流式响应
     response_data = {
         "id": response_id,
         "object": "chat.completion.chunk",
@@ -1810,13 +1770,10 @@ def convert_gemini_to_openai_stream(
         "choices": choices,
     }
 
-    # 只在有 usage 数据且有 finish_reason 时添加 usage
+    # 有 finish_reason 或独立的尾随 usage chunk（choices 为空）时附带 usage
     if usage:
         has_finish_reason = any(choice.get("finish_reason") for choice in choices)
-        if has_finish_reason:
+        if has_finish_reason or not choices:
             response_data["usage"] = usage
 
-    # 转换为 SSE 格式: "data: {json}\n\n"
-    # ensure_ascii=False：中文原文 UTF-8 输出（3字节/字），比 \uXXXX 转义（6字节/字）
-    # 节省一半以上体积，且与 Anthropic/Gemini 转换器行为一致
     return f"data: {json.dumps(response_data, ensure_ascii=False)}\n\n"

@@ -42,6 +42,7 @@ from src.models import OpenAIChatCompletionRequest, model_to_dict
 
 # 本地模块 - API 层
 from src.api.antigravity import non_stream_request, stream_request
+from src.upstream_errors import format_client_error_payload
 
 # 本地模块 - 转换器
 from src.converter.openai2gemini import (
@@ -84,6 +85,30 @@ async def chat_completions(
     # 健康检查
     if is_health_check_request(normalized_dict, format="openai"):
         response = create_health_check_response(format="openai")
+        if openai_request.stream:
+            async def _hc_stream():
+                chunk = {
+                    "id": response["id"],
+                    "object": "chat.completion.chunk",
+                    "created": response["created"],
+                    "model": response["model"],
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": response["choices"][0]["message"]["content"]},
+                        "finish_reason": None,
+                    }],
+                }
+                end_chunk = {
+                    "id": response["id"],
+                    "object": "chat.completion.chunk",
+                    "created": response["created"],
+                    "model": response["model"],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+            return StreamingResponse(_hc_stream(), media_type="text/event-stream")
         return JSONResponse(content=response)
 
     # 处理模型名称和功能检测
@@ -143,17 +168,21 @@ async def chat_completions(
 
         # 提取响应体
         if hasattr(response, "body"):
-            response_body = response.body.decode() if isinstance(response.body, bytes) else response.body
+            response_body = response.body.decode("utf-8", errors="replace") if isinstance(response.body, bytes) else response.body
         elif hasattr(response, "content"):
-            response_body = response.content.decode() if isinstance(response.content, bytes) else response.content
+            response_body = response.content.decode("utf-8", errors="replace") if isinstance(response.content, bytes) else response.content
         else:
             response_body = str(response)
 
         try:
             gemini_response = json.loads(response_body)
         except Exception as e:
-            log.error(f"Failed to parse Gemini response: {e}")
-            raise HTTPException(status_code=500, detail="Response parsing failed")
+            log.error(f"Failed to parse Gemini response (status={status_code}): {e}")
+            err_status = status_code if status_code >= 400 else 502
+            payload = format_client_error_payload(
+                err_status, response_body, dict(getattr(response, "headers", {}) or {})
+            )
+            return JSONResponse(content=payload, status_code=err_status)
 
         # 转换为 OpenAI 格式
         openai_response = convert_gemini_to_openai_response(
@@ -224,7 +253,7 @@ async def chat_completions(
                 return
 
             # 解析 "data: {...}" 格式
-            if chunk_str.startswith("data: "):
+            if chunk_str.startswith("data:"):
                 try:
                     # 转换为 OpenAI 格式
                     openai_chunk_str = convert_gemini_to_openai_stream(
@@ -291,7 +320,7 @@ async def chat_completions(
                     return
 
                 # 解析并转换 Gemini chunk 为 OpenAI 格式
-                if chunk_str.startswith("data: "):
+                if chunk_str.startswith("data:"):
                     try:
                         # 转换为 OpenAI 格式
                         openai_chunk_str = convert_gemini_to_openai_stream(

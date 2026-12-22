@@ -27,6 +27,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import re
+import socket
 
 import httpx
 
@@ -40,6 +42,20 @@ _MAX_REDIRECTS = 5
 
 # 已知的云元数据域名（静态可判）：域名型元数据端点无法用地址段判段。
 _METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+_AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
+
+
+def _ip_allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_private: bool) -> bool:
+    if (
+        addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    if addr.is_loopback or addr.is_private:
+        return allow_private
+    return True
 
 
 def _keepalive_host_allowed(host: str, allow_private: bool = False) -> bool:
@@ -51,21 +67,43 @@ def _keepalive_host_allowed(host: str, allow_private: bool = False) -> bool:
     可用保活任务对内网管理面稳定重放 GET 并经日志回读状态码（探测
     oracle），默认拒绝、自我保活用户显式确认后放行。
     """
-    if host.lower() in _METADATA_HOSTS:
+    lowered = host.rstrip(".").lower()
+    if lowered in _METADATA_HOSTS:
+        return False
+    if lowered == "localhost" or lowered.endswith(".localhost"):
+        return allow_private
+    try:
+        addr = ipaddress.ip_address(lowered)
+    except ValueError:
+        return True  # 普通域名静态放行，出站前再由 DNS 解析复检
+    return _ip_allowed(addr, allow_private=allow_private)
+
+
+async def _resolve_host_allowed(host: str, port: int, allow_private: bool = False) -> bool:
+    """对域名执行 DNS 解析并检查所有返回 IP 是否满足地址段策略。"""
+    if not _keepalive_host_allowed(host, allow_private=allow_private):
         return False
     try:
-        addr = ipaddress.ip_address(host)
+        ipaddress.ip_address(host)
+        return True
     except ValueError:
-        return True  # 普通域名无法静态判段；解析交给出站层
-    if (
-        addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-    ):
-        return False
-    if addr.is_loopback or addr.is_private:
-        return allow_private
+        pass
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
+        )
+    except OSError:
+        return True
+    if not infos:
+        return True
+    for info in infos:
+        raw_ip = info[4][0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if not _ip_allowed(addr, allow_private=allow_private):
+            return False
     return True
 
 
@@ -83,14 +121,11 @@ def validate_keepalive_url(url: str, allow_private: bool = False) -> bool:
         return False
     if parsed.port is not None and not 1 <= parsed.port <= 65535:
         return False
-    # 拒绝内嵌凭据（userinfo）的 URL：保活没有鉴权语义，凭据只会在
-    # 启动/运行日志里原样泄露（GET {url}）。
-    authority = url.split("://", 1)[-1].split("/", 1)[0]
+    # 拒绝内嵌凭据（userinfo）的 URL：兼容没有 / 直接跟 ? 或 # 的情况。
+    authority = _AUTHORITY_SPLIT_RE.split(url.split("://", 1)[-1], maxsplit=1)[0]
     if "@" in authority:
         return False
     # 链路本地 / 云元数据地址段拒绝（见 _keepalive_host_allowed）。
-    # 重定向目标经本函数复检，同一口径；私网/环回需 allow_private
-    # 显式放行。
     return _keepalive_host_allowed(parsed.host, allow_private=allow_private)
 
 
@@ -128,9 +163,7 @@ class OutboundKeepAliveService:
         log.info(f"保活任务启动: GET {url}, 间隔 {interval}s")
         try:
             # 客户端随任务生命周期创建/关闭：取消时 async with 保证连接池
-            # 不悬挂。直连出站（trust_env=False），不跟随 PROXY 环境代理：
-            # 保活目标通常是本服务自身或公网监控端点，代理不可用时保活
-            # 不应一并失效。
+            # 不悬挂。直连出站（trust_env=False），不跟随 PROXY 环境代理。
             async with httpx.AsyncClient(
                 timeout=_REQUEST_TIMEOUT_SECONDS,
                 follow_redirects=False,
@@ -143,6 +176,11 @@ class OutboundKeepAliveService:
                         async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
                             current = httpx.URL(url)
                             for redirect in range(_MAX_REDIRECTS + 1):
+                                port = current.port or (443 if current.scheme == "https" else 80)
+                                if not await _resolve_host_allowed(
+                                    current.host, port, allow_private=allow_private
+                                ):
+                                    raise ValueError("保活目标解析到受限地址。")
                                 async with client.stream("GET", current) as response:
                                     if response.has_redirect_location:
                                         if redirect == _MAX_REDIRECTS:
@@ -156,7 +194,7 @@ class OutboundKeepAliveService:
                                             raise ValueError("保活重定向地址无效。")
                                         continue
                                     log.info(
-                                        f"保活 GET {url} -> {response.status_code}"
+                                        f"保活 GET {current} -> {response.status_code}"
                                     )
                                     break
                     except asyncio.CancelledError:

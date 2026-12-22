@@ -19,8 +19,15 @@ security = HTTPBearer()
 
 # ====================== OAuth Configuration ======================
 
-# Antigravity CLI 客户端仿真常量
-_DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.5.16"
+# Antigravity CLI 客户端版本常量（与官方自动更新清单同步；2026-12-22 最新为 1.6.2）
+_DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.6.2"
+
+# 已确认与版本号严格成对的官方构建 CL 表。
+# 发布清单不包含 cl 字段：绝不将新版版本号与旧版 cl 混搭发送；
+# 如需为自定义版本指定匹配 cl，可通过环境变量 ANTIGRAVITY_CLI_BUILD_CL 配置。
+_KNOWN_CLI_BUILD_CLS: Dict[str, str] = {
+    "1.5.16": "1028571191",
+}
 
 # 版本来源：官方 CLI 发布清单（与 antigravity.google/cli/install.sh 同源）。
 # 版本号与平台无关，任取一份即可；两份用于容灾。
@@ -29,21 +36,38 @@ _CLI_MANIFEST_URLS = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json",
 )
 
+_CLI_VERSION_LOCK = threading.Lock()
+_ENV_CLI_VERSION = os.getenv("ANTIGRAVITY_CLI_VERSION", "").strip().lstrip("vV")
+_ENV_CLI_BUILD_CL = os.getenv("ANTIGRAVITY_CLI_BUILD_CL", "").strip()
+
 
 def _get_latest_antigravity_cli_version() -> str:
     """从官方发布清单获取最新 Antigravity CLI 版本；全部失败时返回默认版本。"""
-    for url in _CLI_MANIFEST_URLS:
-        try:
-            response = httpx.get(url, timeout=10.0)
-            response.raise_for_status()
-            manifest = response.json()
-        except (httpx.HTTPError, ValueError) as error:
-            log.debug(f"获取 Antigravity CLI 版本清单失败（{url}）：{error}")
-            continue
+    proxy_url = os.getenv("PROXY", "").strip() or None
+    if proxy_url:
+        scheme = proxy_url.split("://", 1)[0].lower() if "://" in proxy_url else ""
+        if scheme not in ("http", "https", "socks5", "socks5h"):
+            proxy_url = None
+    client_kwargs = {"timeout": 10.0}
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
 
-        version = manifest.get("version") if isinstance(manifest, dict) else None
-        if isinstance(version, str) and version.strip():
-            return version.strip().lstrip("vV")
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            for url in _CLI_MANIFEST_URLS:
+                try:
+                    response = client.get(url)
+                    response.raise_for_status()
+                    manifest = response.json()
+                except (httpx.HTTPError, ValueError) as error:
+                    log.debug(f"获取 Antigravity CLI 版本清单失败（{url}）：{error}")
+                    continue
+
+                version = manifest.get("version") if isinstance(manifest, dict) else None
+                if isinstance(version, str) and version.strip():
+                    return version.strip().lstrip("vV")
+    except Exception as error:
+        log.debug(f"创建 CLI 版本查询客户端失败：{error}")
 
     log.warning(
         f"官方版本清单均不可用，使用默认版本 {_DEFAULT_ANTIGRAVITY_CLI_VERSION}"
@@ -51,52 +75,73 @@ def _get_latest_antigravity_cli_version() -> str:
     return _DEFAULT_ANTIGRAVITY_CLI_VERSION
 
 
-# CLI 版本：默认值立即可用，最新版由后台线程获取后热替换。
+# CLI 版本：默认值立即可用，最新版由后台线程获取后热替换（若环境变量已固定则跳过拉取）。
 # 不在 import 时同步请求网络（避免启动被阻塞最多 10 秒）。
-ANTIGRAVITY_CLI_VERSION = _DEFAULT_ANTIGRAVITY_CLI_VERSION
+ANTIGRAVITY_CLI_VERSION = _ENV_CLI_VERSION or _DEFAULT_ANTIGRAVITY_CLI_VERSION
 
-# UA 构造常量（对齐官方 CLI v1.5.16 实测抓包格式）
-ANTIGRAVITY_CLI_OS_TYPE = "windows"
-ANTIGRAVITY_CLI_ARCH = "amd64"
-_ANTIGRAVITY_CLI_BUILD_CL = "1028571191"  # 官方 1.5.16 构建的 changelist 号
+# UA 构造常量
+ANTIGRAVITY_CLI_OS_TYPE = os.getenv("ANTIGRAVITY_CLI_OS_TYPE", "windows").strip() or "windows"
+ANTIGRAVITY_CLI_ARCH = os.getenv("ANTIGRAVITY_CLI_ARCH", "amd64").strip() or "amd64"
+
+
+def _resolve_cli_build_cl(version: str) -> Optional[str]:
+    """返回与指定 CLI 版本严格匹配的 cl；未知版本返回 None，避免版本与 cl 错配。"""
+    if _ENV_CLI_BUILD_CL:
+        return _ENV_CLI_BUILD_CL
+    return _KNOWN_CLI_BUILD_CLS.get(version)
 
 
 def get_antigravity_user_agent(purpose: Optional[str] = None) -> str:
-    """返回 Antigravity CLI 仿真 User-Agent（版本由后台线程异步刷新）。
+    """返回 Antigravity CLI User-Agent（版本与 cl 保持一致）。
 
-    对齐官方 CLI v1.5.16 实测格式：
-        antigravity/cli/1.5.16 (aidev_client; os_type=windows; arch=amd64;
-        cl=1028571191; auth_method=oauth-personal[; purpose=<purpose>])
+    格式：
+        antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>;
+        [cl=<matching_cl>; ]auth_method=oauth-personal[; purpose=<purpose>])
 
-    auth_method 与官方一致地按登录方式取值（oauth-personal / business /
-    aicode / gemini_api_key / adc）；本项目走个人 Google OAuth，固定为
-    oauth-personal。purpose 为空时省略该段（与官方 generateContent 请求
-    的 UA 一致；模型可用性探测等用途会携带 purpose）。
+    当发布清单升级到尚未录入匹配 cl 的新版本且未设置 ANTIGRAVITY_CLI_BUILD_CL 时，
+    会自动省略 cl 字段，避免出现新版版本号搭配旧版 cl 的不一致问题。
     """
+    with _CLI_VERSION_LOCK:
+        version = ANTIGRAVITY_CLI_VERSION
+    build_cl = _resolve_cli_build_cl(version)
+
     parts = [
         "aidev_client",
         f"os_type={ANTIGRAVITY_CLI_OS_TYPE}",
         f"arch={ANTIGRAVITY_CLI_ARCH}",
-        f"cl={_ANTIGRAVITY_CLI_BUILD_CL}",
-        "auth_method=oauth-personal",
     ]
+    if build_cl:
+        parts.append(f"cl={build_cl}")
+    parts.append("auth_method=oauth-personal")
     if purpose:
         parts.append(f"purpose={purpose}")
     joined = "; ".join(parts)
-    return f"antigravity/cli/{ANTIGRAVITY_CLI_VERSION} ({joined})"
+    return f"antigravity/cli/{version} ({joined})"
 
 
 def _refresh_cli_version_in_background() -> None:
-    """后台线程获取最新 CLI 版本，完成后替换默认值"""
+    """后台线程获取最新 CLI 版本，完成后热替换默认值"""
+    if _ENV_CLI_VERSION:
+        cl_note = f", cl={_resolve_cli_build_cl(_ENV_CLI_VERSION)}" if _resolve_cli_build_cl(_ENV_CLI_VERSION) else ", cl=省略"
+        log.info(f"使用环境变量指定的 Antigravity CLI 版本: {_ENV_CLI_VERSION}{cl_note}")
+        return
 
     def _worker():
         global ANTIGRAVITY_CLI_VERSION
         version = _get_latest_antigravity_cli_version()
-        if version != ANTIGRAVITY_CLI_VERSION:
+        with _CLI_VERSION_LOCK:
+            changed = version != ANTIGRAVITY_CLI_VERSION
             ANTIGRAVITY_CLI_VERSION = version
-            log.info(f"当前 Antigravity CLI 版本已更新为: {version}")
+        matched_cl = _resolve_cli_build_cl(version)
+        cl_note = (
+            f"（cl={matched_cl}）"
+            if matched_cl
+            else "（发布清单未提供 cl，已省略避免版本与 cl 不一致）"
+        )
+        if changed:
+            log.info(f"当前 Antigravity CLI 版本已更新为: {version}{cl_note}")
         else:
-            log.info(f"当前 Antigravity CLI 版本: {version}")
+            log.info(f"当前 Antigravity CLI 版本: {version}{cl_note}")
 
     threading.Thread(target=_worker, daemon=True, name="antigravity-cli-version").start()
 

@@ -30,6 +30,12 @@ async def build_streaming_response_or_error(
         return Response(status_code=204)
 
     if isinstance(first_item, Response):
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
         return first_item
 
     return StreamingResponse(

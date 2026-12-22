@@ -54,7 +54,7 @@ async def serve_control_panel():
     except FileNotFoundError:
         raise HTTPException(
             status_code=500,
-            detail="前端资源未构建，请先运行 frontend 目录下的 npm run build",
+            detail="前端资源未构建，请先运行 frontend 目录下的 pnpm build",
         )
     except Exception as e:
         log.error(f"加载控制面板页面失败: {e}")

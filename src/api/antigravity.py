@@ -36,6 +36,10 @@ from src.usage_log import (
     record_usage_log,
 )
 from src.request_body_log import record_request_body
+from src.upstream_errors import (
+    classify_upstream_error,
+    format_client_error_payload,
+)
 
 # 导入共同的基础功能
 from src.api.utils import (
@@ -207,7 +211,34 @@ def build_antigravity_headers(
 
 def _is_retryable_status(status_code: int, disable_error_codes: List[int]) -> bool:
     """统一判断是否属于可重试状态码。"""
-    return status_code in (429, 503) or status_code in disable_error_codes
+    return status_code in (429, 500, 503) or status_code in disable_error_codes
+
+
+def _cancel_task(task: Optional[asyncio.Task]) -> None:
+    """取消尚未消费的预热凭证任务，避免 Task 泄漏告警。"""
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _make_clean_error_response(
+    status_code: int,
+    body_text: str,
+    headers: Optional[Dict[str, str]],
+    fallback_response: Response,
+) -> Tuple[Response, Dict[str, Any]]:
+    """对上游错误分类；HTML 网关错误改写为结构化 JSON 响应，其余保留原响应。"""
+    classified = classify_upstream_error(status_code, body_text, headers)
+    if classified["is_html"]:
+        clean_resp = Response(
+            content=json.dumps(
+                format_client_error_payload(status_code, body_text, headers),
+                ensure_ascii=False,
+            ),
+            status_code=status_code,
+            media_type="application/json",
+        )
+        return clean_resp, classified
+    return fallback_response, classified
 
 
 async def _switch_credential_for_retry(
@@ -379,7 +410,8 @@ async def stream_request(
         return
 
     # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
-    target_url = f"{await get_antigravity_api_url()}/v1internal:streamGenerateContent?alt=sse"
+    api_base_url = (await get_antigravity_api_url()).rstrip("/")
+    target_url = f"{api_base_url}/v1internal:streamGenerateContent?alt=sse"
 
     # 流式请求携带官方 SSE Accept 头（对齐官方 CLI 逆向证据）
     auth_headers = build_antigravity_headers(access_token, headers, streaming=True)
@@ -393,12 +425,11 @@ async def stream_request(
     max_retries = retry_config["max_retries"]
     retry_interval = retry_config["retry_interval"]
 
-    DISABLE_ERROR_CODES = await get_auto_ban_error_codes()  # 禁用凭证的错误码
-    last_error_response = None  # 记录最后一次的错误响应
-    last_error_body = ""  # 详细日志：最后一次的错误响应体
-    next_cred_task = None  # 预热的下一个凭证任务
+    DISABLE_ERROR_CODES = await get_auto_ban_error_codes()
+    last_error_response = None
+    last_error_body = ""
+    next_cred_task = None
 
-    # 内部函数：快速更新凭证(只更新token和project_id,避免重建整个请求)
     async def refresh_credential_fast():
         nonlocal current_file, access_token, auth_headers, project_id, final_payload
         cred_result = await get_valid_credential(
@@ -411,7 +442,6 @@ async def stream_request(
         project_id = credential_data.get("project_id", "")
         if not access_token:
             return None
-        # 只更新token和project_id,不重建整个headers和payload
         auth_headers["Authorization"] = f"Bearer {access_token}"
         final_payload["project"] = project_id
         return True
@@ -427,216 +457,221 @@ async def stream_request(
         final_payload["project"] = project_id
         return True
 
-    for attempt in range(max_retries + 1):
-        success_recorded = False  # 标记是否已记录成功
-        need_retry = False  # 标记是否需要重试
-        usage_tokens: Dict[str, int] = {}  # 从流中提取的 token 用量
-        attempt_start_time = time.time()  # 本次上游调用开始时间
+    try:
+        for attempt in range(max_retries + 1):
+            success_recorded = False
+            need_retry = False
+            usage_tokens: Dict[str, int] = {}
+            attempt_start_time = time.time()
 
-        async def _log_stream_result(status_code: int, success: bool, error_message: str = "") -> None:
-            """
-            写入一次上游调用的请求日志（调用一次谷歌 API 产生一条日志；
-            重试会在后续 attempt 各自再记一条，属于正常行为）。
-            """
-            # 请求体详细日志：命中配置错误码时写盘，数据库只存文件索引
-            request_log_file = await _record_request_body_detail(
-                status_code,
-                error_message,
-                log_entry,
-                url=target_url,
-                headers=auth_headers,
-                payload=final_payload,
-                response_body=last_error_body,
-                is_stream=True,
-            )
+            async def _log_stream_result(status_code: int, success: bool, error_message: str = "") -> None:
+                request_log_file = await _record_request_body_detail(
+                    status_code,
+                    error_message,
+                    log_entry,
+                    url=target_url,
+                    headers=auth_headers,
+                    payload=final_payload,
+                    response_body=last_error_body,
+                    is_stream=True,
+                )
 
-            # 每条日志记录本次调用实际使用的凭证
-            await record_usage_log({
-                **log_entry,
-                "credential_email": current_file,
-                "status_code": status_code,
-                "success": success,
-                "use_time": time.time() - attempt_start_time,
-                "error_message": error_message[:500],
-                "request_log_file": request_log_file,
-                **usage_tokens,
-            })
+                await record_usage_log({
+                    **log_entry,
+                    "credential_email": current_file,
+                    "status_code": status_code,
+                    "success": success,
+                    "use_time": time.time() - attempt_start_time,
+                    "error_message": error_message[:500],
+                    "request_log_file": request_log_file,
+                    **usage_tokens,
+                })
 
-        try:
-            async for chunk in stream_post_async(
-                url=target_url,
-                body=final_payload,
-                native=native,
-                headers=auth_headers
-            ):
-                # 判断是否是Response对象
-                if isinstance(chunk, Response):
-                    status_code = chunk.status_code
-                    last_error_response = chunk  # 记录最后一次错误
+            try:
+                async for chunk in stream_post_async(
+                    url=target_url,
+                    body=final_payload,
+                    native=native,
+                    headers=auth_headers
+                ):
+                    if isinstance(chunk, Response):
+                        status_code = chunk.status_code
+                        error_body = (
+                            chunk.body.decode("utf-8", errors="replace")
+                            if isinstance(chunk.body, bytes)
+                            else str(chunk.body)
+                        )
+                        clean_chunk, classified = _make_clean_error_response(
+                            status_code, error_body, dict(chunk.headers), chunk
+                        )
+                        last_error_response = clean_chunk
+                        last_error_body = classified["stored_body"]
 
-                    # 缓存错误解析结果,避免重复decode
-                    error_body = None
-                    try:
-                        error_body = chunk.body.decode('utf-8') if isinstance(chunk.body, bytes) else str(chunk.body)
-                    except Exception:
-                        error_body = ""
-                    last_error_body = error_body or ""
+                        if classified["category"] == "sandbox_lockdown":
+                            log.error(f"[ANTIGRAVITY STREAM] {classified['summary']}")
+                            await record_api_call_error(
+                                current_file, status_code, None, model_name=model_name,
+                                error_message=classified["stored_body"],
+                            )
+                            await _log_stream_result(status_code, False, classified["summary"])
+                            yield clean_chunk
+                            return
 
-                    # 如果错误码是429、503或者在禁用码当中，做好记录后进行重试
-                    if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
-                        log.warning(f"[ANTIGRAVITY STREAM] 流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
-
-                        # 解析冷却时间
-                        cooldown_until = None
-                        if (status_code == 429 or status_code == 503) and error_body:
-                            try:
-                                cooldown_until = await parse_and_log_cooldown(error_body)
-                            except Exception:
-                                pass
-
-                        # 预热下一个凭证（仅在重试开启时预热，避免重试关闭时白白浪费一次选取）
-                        if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:
-                            next_cred_task = asyncio.create_task(
-                                get_valid_credential(
-                                    model_name=model_name, session_key=session_key
-                                )
+                        if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
+                            log.warning(
+                                f"[ANTIGRAVITY STREAM] 流式请求失败 (status={status_code}, "
+                                f"category={classified['category']}), 凭证: {current_file}, "
+                                f"响应: {classified['log_body']}"
                             )
 
-                        # 记录错误并切换凭证
-                        await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                            error_message=error_body
-                        )
-                        # 本次上游调用产生一条日志（重试会再各记一条）
-                        await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
+                            cooldown_until = None
+                            if status_code in (429, 503):
+                                try:
+                                    cooldown_until = await parse_and_log_cooldown(error_body)
+                                except Exception:
+                                    pass
+                                if cooldown_until is None and classified["retry_after_seconds"] is not None:
+                                    cooldown_until = time.time() + classified["retry_after_seconds"]
+                                elif cooldown_until is None and status_code == 429:
+                                    cooldown_until = time.time() + max(retry_interval, 5.0)
 
-                        # 检查是否应该重试
-                        should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                            if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:
+                                next_cred_task = asyncio.create_task(
+                                    get_valid_credential(
+                                        model_name=model_name, session_key=session_key
+                                    )
+                                )
 
-                        if should_retry and attempt < max_retries:
-                            need_retry = True
-                            break  # 跳出内层循环，准备重试
+                            await record_api_call_error(
+                                current_file, status_code, cooldown_until, model_name=model_name,
+                                error_message=classified["stored_body"],
+                            )
+                            await _log_stream_result(status_code, False, classified["summary"] or f"HTTP {status_code}")
+
+                            should_retry = await handle_error_with_retry(
+                                status_code,
+                                current_file,
+                                retry_config["retry_enabled"],
+                                attempt,
+                                max_retries,
+                                retry_interval,
+                                allow_auto_ban=classified["allow_auto_ban"],
+                            )
+
+                            if should_retry and attempt < max_retries:
+                                need_retry = True
+                                break
+                            else:
+                                log.error("[ANTIGRAVITY STREAM] 达到最大重试次数或不应重试，返回错误响应")
+                                yield clean_chunk
+                                return
                         else:
-                            # 不重试，直接返回原始错误
-                            log.error(f"[ANTIGRAVITY STREAM] 达到最大重试次数或不应重试，返回原始错误")
-                            yield chunk
+                            log.error(
+                                f"[ANTIGRAVITY STREAM] 流式请求失败，非重试错误码 (status={status_code}, "
+                                f"category={classified['category']}), 凭证: {current_file}, "
+                                f"响应: {classified['log_body']}"
+                            )
+                            await record_api_call_error(
+                                current_file, status_code, None, model_name=model_name,
+                                error_message=classified["stored_body"],
+                            )
+                            await _log_stream_result(status_code, False, classified["summary"] or f"HTTP {status_code}")
+                            yield clean_chunk
                             return
                     else:
-                        # 错误码不在禁用码当中，直接返回，无需重试
-                        log.error(f"[ANTIGRAVITY STREAM] 流式请求失败，非重试错误码 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
-                        await record_api_call_error(current_file, status_code, None, model_name=model_name,
-                            error_message=error_body
-                        )
-                        await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
+                        if not success_recorded:
+                            await record_api_call_success(current_file, model_name=model_name)
+                            success_recorded = True
+                            log.debug(f"[ANTIGRAVITY STREAM] 开始接收流式响应，模型: {model_name}")
+
+                        if native is False and "usageMetadata" in chunk:
+                            extracted = extract_usage_tokens(chunk)
+                            if extracted:
+                                usage_tokens = extracted
+
                         yield chunk
+
+                if success_recorded:
+                    log.debug(f"[ANTIGRAVITY STREAM] 流式响应完成，模型: {model_name}")
+                    await _log_stream_result(200, True)
+                    return
+                elif not need_retry:
+                    log.warning(f"[ANTIGRAVITY STREAM] 收到空回复，无任何内容，凭证: {current_file}")
+                    await _log_stream_result(200, False, "Empty response from API")
+
+                    if retry_config["retry_enabled"] and attempt < max_retries:
+                        need_retry = True
+                    else:
+                        log.error("[ANTIGRAVITY STREAM] 空回复达到最大重试次数或重试已关闭")
+                        yield Response(
+                            content=json.dumps({"error": {"message": "服务返回空回复", "code": 502}}, ensure_ascii=False),
+                            status_code=502,
+                            media_type="application/json"
+                        )
                         return
-                else:
-                    # 不是Response，说明是真流，直接yield返回
-                    # 只在第一个chunk时记录成功
-                    if not success_recorded:
-                        await record_api_call_success(current_file, model_name=model_name)
-                        success_recorded = True
-                        log.debug(f"[ANTIGRAVITY STREAM] 开始接收流式响应，模型: {model_name}")
 
-                    # 从流块中提取 token 用量（热路径优化）：
-                    # usageMetadata 几乎只出现在流尾块。先用低开销的子串探测，
-                    # 命中才做完整 JSON 解析，避免对每个 chunk 两次 json.loads
-                    if native is False and "usageMetadata" in chunk:
-                        extracted = extract_usage_tokens(chunk)
-                        if extracted:
-                            usage_tokens = extracted
+                if need_retry:
+                    log.info(f"[ANTIGRAVITY STREAM] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
 
-                    yield chunk
-
-            # 流式请求完成，检查结果
-            if success_recorded:
-                log.debug(f"[ANTIGRAVITY STREAM] 流式响应完成，模型: {model_name}")
-                await _log_stream_result(200, True)
-                return
-            elif not need_retry:
-                # 没有收到任何数据（空回复），需要重试
-                log.warning(f"[ANTIGRAVITY STREAM] 收到空回复，无任何内容，凭证: {current_file}")
-                await record_api_call_error(current_file, 200, None, model_name=model_name,
-                    error_message="Empty response from API"
-                )
-                # 本次上游调用（空回复）产生一条日志
-                await _log_stream_result(200, False, "Empty response from API")
-
-                if attempt < max_retries:
-                    need_retry = True
-                else:
-                    log.error(f"[ANTIGRAVITY STREAM] 空回复达到最大重试次数")
-                    yield Response(
-                        content=json.dumps({"error": "服务返回空回复"}),
-                        status_code=500,
-                        media_type="application/json"
+                    switched, next_cred_task = await _switch_credential_for_retry(
+                        next_cred_task=next_cred_task,
+                        retry_interval=retry_interval,
+                        refresh_credential_fast=refresh_credential_fast,
+                        apply_cred_result=apply_cred_result,
+                        log_prefix="[ANTIGRAVITY STREAM]",
                     )
-                    return
-            
-            # 统一处理重试
-            if need_retry:
-                log.info(f"[ANTIGRAVITY STREAM] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
+                    if not switched:
+                        log.error("[ANTIGRAVITY STREAM] 重试时无可用凭证或令牌")
+                        yield Response(
+                            content=json.dumps({"error": {"message": "当前无可用凭证", "code": 503}}, ensure_ascii=False),
+                            status_code=503,
+                            media_type="application/json"
+                        )
+                        return
+                    continue
 
-                switched, next_cred_task = await _switch_credential_for_retry(
-                    next_cred_task=next_cred_task,
-                    retry_interval=retry_interval,
-                    refresh_credential_fast=refresh_credential_fast,
-                    apply_cred_result=apply_cred_result,
-                    log_prefix="[ANTIGRAVITY STREAM]",
-                )
-                if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
-                    log.error("[ANTIGRAVITY STREAM] 重试时无可用凭证或令牌")
-                    yield Response(
-                        content=json.dumps({"error": "当前无可用凭证"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
-                    return
-                continue  # 重试
+            except GeneratorExit:
+                if success_recorded:
+                    log.debug("[ANTIGRAVITY STREAM] 生成器被提前关闭，异步补记成功日志")
+                    asyncio.get_running_loop().create_task(_log_stream_result(200, True))
+                raise
 
-        except GeneratorExit:
-            # 下游提前关闭了本生成器（转换器断流、抗截断续传、客户端断开等）。
-            # 已收到上游数据却未走到正常收尾时，补记一条成功日志，避免请求
-            # 日志丢失（issue #438）；GeneratorExit 不可吞，必须 re-raise
-            if success_recorded:
-                log.debug("[ANTIGRAVITY STREAM] 生成器被提前关闭，补记成功日志")
-                await _log_stream_result(200, True)
-            raise
-
-        except Exception as e:
-            log.error(f"[ANTIGRAVITY STREAM] 流式请求异常: {e}, 凭证: {current_file}")
-            if attempt < max_retries:
-                log.info(f"[ANTIGRAVITY STREAM] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
-                # 本次上游调用（异常）产生一条日志
+            except Exception as e:
+                log.error(f"[ANTIGRAVITY STREAM] 流式请求异常: {e}, 凭证: {current_file}")
                 await _log_stream_result(500, False, f"异常: {e}")
-                await asyncio.sleep(retry_interval)
-                continue
-            else:
-                # 所有重试都失败，返回最后一次的错误（如果有）
+                if retry_config["retry_enabled"] and attempt < max_retries:
+                    log.info(f"[ANTIGRAVITY STREAM] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
+                    switched, next_cred_task = await _switch_credential_for_retry(
+                        next_cred_task=next_cred_task,
+                        retry_interval=retry_interval,
+                        refresh_credential_fast=refresh_credential_fast,
+                        apply_cred_result=apply_cred_result,
+                        log_prefix="[ANTIGRAVITY STREAM]",
+                    )
+                    if switched:
+                        continue
                 log.error(f"[ANTIGRAVITY STREAM] 所有重试均失败，最后异常: {e}")
-                await _log_stream_result(500, False, f"异常: {e}")
                 if last_error_response:
                     yield last_error_response
                 else:
-                    # 如果没有记录到错误响应，返回500错误
                     yield Response(
-                        content=json.dumps({"error": f"流式请求异常: {str(e)}"}),
+                        content=json.dumps({"error": {"message": f"流式请求异常: {str(e)}", "code": 500}}, ensure_ascii=False),
                         status_code=500,
                         media_type="application/json"
                     )
                 return
 
-    # 所有重试均已耗尽（for循环正常结束）——每次上游调用均已各自记录日志，
-    # 这里不额外记录，直接返回最后一次的错误响应
-    log.error("[ANTIGRAVITY STREAM] 所有重试均失败")
-    if last_error_response:
-        yield last_error_response
-    else:
-        yield Response(
-            content=json.dumps({"error": "请求失败，所有重试均已耗尽"}),
-            status_code=429,
-            media_type="application/json"
-        )
+        log.error("[ANTIGRAVITY STREAM] 所有重试均失败")
+        if last_error_response:
+            yield last_error_response
+        else:
+            yield Response(
+                content=json.dumps({"error": {"message": "请求失败，所有重试均已耗尽", "code": 502}}, ensure_ascii=False),
+                status_code=502,
+                media_type="application/json"
+            )
+    finally:
+        _cancel_task(next_cred_task)
 
 
 async def non_stream_request(
@@ -736,7 +771,8 @@ async def non_stream_request(
         )
 
     # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
-    target_url = f"{await get_antigravity_api_url()}/v1internal:generateContent"
+    api_base_url = (await get_antigravity_api_url()).rstrip("/")
+    target_url = f"{api_base_url}/v1internal:generateContent"
 
     auth_headers = build_antigravity_headers(access_token, headers)
 
@@ -782,153 +818,202 @@ async def non_stream_request(
         final_payload["project"] = project_id
         return True
 
-    for attempt in range(max_retries + 1):
-        need_retry = False  # 标记是否需要重试
-        attempt_start_time = time.time()  # 本次上游调用开始时间
-        
-        try:
-            response = await post_async(
-                url=target_url,
-                json=final_payload,
-                headers=auth_headers
-            )
+    try:
+        for attempt in range(max_retries + 1):
+            need_retry = False  # 标记是否需要重试
+            attempt_start_time = time.time()  # 本次上游调用开始时间
 
-            status_code = response.status_code
+            try:
+                response = await post_async(
+                    url=target_url,
+                    json=final_payload,
+                    headers=auth_headers
+                )
 
-            # 成功
-            if status_code == 200:
-                # 检查是否为空回复
-                if not response.content or len(response.content) == 0:
-                    log.warning(f"[ANTIGRAVITY] 收到200响应但内容为空，凭证: {current_file}")
-                    
-                    # 记录错误
-                    await record_api_call_error(current_file, 200, None, model_name=model_name,
-                        error_message="Empty response from API"
-                    )
-                    # 本次上游调用（空回复）产生一条日志
-                    await _log_result(200, False, error_message="Empty response from API")
-                    
-                    if attempt < max_retries:
-                        need_retry = True
+                status_code = response.status_code
+
+                # 成功
+                if status_code == 200:
+                    # 检查是否为空回复
+                    if not response.content or len(response.content) == 0:
+                        log.warning(f"[ANTIGRAVITY] 收到200响应但内容为空，凭证: {current_file}")
+                        await _log_result(200, False, error_message="Empty response from API")
+
+                        if retry_config["retry_enabled"] and attempt < max_retries:
+                            need_retry = True
+                        else:
+                            log.error("[ANTIGRAVITY] 空回复达到最大重试次数或重试已关闭")
+                            return Response(
+                                content=json.dumps({"error": {"message": "服务返回空回复", "code": 502}}, ensure_ascii=False),
+                                status_code=502,
+                                media_type="application/json"
+                            )
                     else:
-                        log.error(f"[ANTIGRAVITY] 空回复达到最大重试次数")
+                        # 正常响应（过滤与已解压 body 矛盾的上游响应头）
+                        await record_api_call_success(current_file, model_name=model_name)
+                        await _log_result(200, True, response_content=response.content)
                         return Response(
-                            content=json.dumps({"error": "服务返回空回复"}),
-                            status_code=500,
-                            media_type="application/json"
+                            content=response.content,
+                            status_code=200,
+                            headers=safe_response_headers(response.headers)
                         )
-                else:
-                    # 正常响应（过滤与已解压 body 矛盾的上游响应头）
-                    await record_api_call_success(current_file, model_name=model_name)
-                    await _log_result(200, True, response_content=response.content)
-                    return Response(
+
+                # 失败 - 记录最后一次错误并统一分类
+                if status_code != 200:
+                    fallback_response = Response(
                         content=response.content,
-                        status_code=200,
+                        status_code=status_code,
                         headers=safe_response_headers(response.headers)
                     )
 
-            # 失败 - 记录最后一次错误
-            if status_code != 200:
-                last_error_response = Response(
-                    content=response.content,
-                    status_code=status_code,
-                    headers=safe_response_headers(response.headers)
-                )
+                    error_text = ""
+                    try:
+                        error_text = response.text
+                    except Exception:
+                        pass
 
-                # 判断是否需要重试
-                # 缓存错误文本,避免重复解析
-                error_text = ""
-                try:
-                    error_text = response.text
-                except Exception:
-                    pass
-                last_error_body = error_text
+                    clean_response, classified = _make_clean_error_response(
+                        status_code, error_text, dict(response.headers), fallback_response
+                    )
+                    last_error_response = clean_response
+                    last_error_body = classified["stored_body"]
 
-                if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
-                    log.warning(f"[ANTIGRAVITY] 非流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_text[:500] if error_text else '无'}")
+                    if classified["category"] == "sandbox_lockdown":
+                        log.error(f"[ANTIGRAVITY] {classified['summary']}")
+                        await record_api_call_error(
+                            current_file, status_code, None, model_name=model_name,
+                            error_message=classified["stored_body"]
+                        )
+                        await _log_result(status_code, False, error_message=classified["summary"])
+                        return clean_response
 
-                    # 解析冷却时间
-                    cooldown_until = None
-                    if (status_code == 429 or status_code == 503) and error_text:
-                        try:
-                            cooldown_until = await parse_and_log_cooldown(error_text)
-                        except Exception:
-                            pass
+                    if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
+                        log.warning(
+                            f"[ANTIGRAVITY] 非流式请求失败 (status={status_code}, "
+                            f"category={classified['category']}), 凭证: {current_file}, "
+                            f"响应: {classified['log_body']}"
+                        )
 
-                    # 并行预热下一个凭证,不阻塞当前处理（仅在重试开启时预热）
-                    if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:
-                        next_cred_task = asyncio.create_task(
+                        # 解析冷却时间
+                        cooldown_until = None
+                        if status_code in (429, 503):
+                            try:
+                                cooldown_until = await parse_and_log_cooldown(error_text)
+                            except Exception:
+                                pass
+                            if cooldown_until is None and classified["retry_after_seconds"] is not None:
+                                cooldown_until = time.time() + classified["retry_after_seconds"]
+                            elif cooldown_until is None and status_code == 429:
+                                cooldown_until = time.time() + max(retry_interval, 5.0)
+
+                        # 并行预热下一个凭证,不阻塞当前处理（仅在重试开启时预热）
+                        if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:
+                            next_cred_task = asyncio.create_task(
                                 get_valid_credential(
                                     model_name=model_name, session_key=session_key
                                 )
                             )
 
-                    # 记录错误并切换凭证
-                    await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                        error_message=error_text
-                    )
-                    # 本次上游调用产生一条日志（重试会再各记一条）
-                    await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
+                        # 记录错误并切换凭证
+                        await record_api_call_error(
+                            current_file, status_code, cooldown_until, model_name=model_name,
+                            error_message=classified["stored_body"]
+                        )
+                        # 本次上游调用产生一条日志（重试会再各记一条）
+                        await _log_result(
+                            status_code, False, error_message=classified["summary"] or f"HTTP {status_code}"
+                        )
 
-                    # 检查是否应该重试
-                    should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                        # 检查是否应该重试（HTML/沙盒/429/5xx 等不会自动禁用凭证）
+                        should_retry = await handle_error_with_retry(
+                            status_code,
+                            current_file,
+                            retry_config["retry_enabled"],
+                            attempt,
+                            max_retries,
+                            retry_interval,
+                            allow_auto_ban=classified["allow_auto_ban"],
+                        )
 
-                    if should_retry and attempt < max_retries:
-                        need_retry = True
+                        if should_retry and attempt < max_retries:
+                            need_retry = True
+                        else:
+                            # 不重试，直接返回错误响应
+                            log.error("[ANTIGRAVITY] 达到最大重试次数或不应重试，返回错误响应")
+                            return clean_response
                     else:
-                        # 不重试，直接返回原始错误
-                        log.error(f"[ANTIGRAVITY] 达到最大重试次数或不应重试，返回原始错误")
+                        # 错误码不在禁用码当中，直接返回，无需重试
+                        log.error(
+                            f"[ANTIGRAVITY] 非流式请求失败，非重试错误码 (status={status_code}, "
+                            f"category={classified['category']}), 凭证: {current_file}, "
+                            f"响应: {classified['log_body']}"
+                        )
+                        await record_api_call_error(
+                            current_file, status_code, None, model_name=model_name,
+                            error_message=classified["stored_body"]
+                        )
+                        await _log_result(
+                            status_code, False, error_message=classified["summary"] or f"HTTP {status_code}"
+                        )
+                        return clean_response
+
+                # 统一处理重试
+                if need_retry:
+                    log.info(f"[ANTIGRAVITY] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
+
+                    switched, next_cred_task = await _switch_credential_for_retry(
+                        next_cred_task=next_cred_task,
+                        retry_interval=retry_interval,
+                        refresh_credential_fast=refresh_credential_fast,
+                        apply_cred_result=apply_cred_result,
+                        log_prefix="[ANTIGRAVITY]",
+                    )
+                    if not switched:
+                        # 换凭证失败，本次未调用谷歌 API，不产生日志
+                        log.error("[ANTIGRAVITY] 重试时无可用凭证或令牌")
+                        return Response(
+                            content=json.dumps({"error": {"message": "当前无可用凭证", "code": 503}}, ensure_ascii=False),
+                            status_code=503,
+                            media_type="application/json"
+                        )
+                    continue  # 重试
+
+            except Exception as e:
+                log.error(f"[ANTIGRAVITY] 非流式请求异常: {e}, 凭证: {current_file}")
+                if retry_config["retry_enabled"] and attempt < max_retries:
+                    log.info(f"[ANTIGRAVITY] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
+                    await _log_result(502, False, error_message=f"异常: {e}")
+                    switched, next_cred_task = await _switch_credential_for_retry(
+                        next_cred_task=next_cred_task,
+                        retry_interval=retry_interval,
+                        refresh_credential_fast=refresh_credential_fast,
+                        apply_cred_result=apply_cred_result,
+                        log_prefix="[ANTIGRAVITY]",
+                    )
+                    if not switched:
+                        log.error("[ANTIGRAVITY] 异常重试时无可用凭证或令牌")
+                        if last_error_response:
+                            return last_error_response
+                        return Response(
+                            content=json.dumps({"error": {"message": f"非流式请求异常: {e}", "code": 502}}, ensure_ascii=False),
+                            status_code=502,
+                            media_type="application/json"
+                        )
+                    continue
+                else:
+                    # 所有重试都失败，返回最后一次的错误（如果有）或502错误
+                    log.error(f"[ANTIGRAVITY] 所有重试均失败，最后异常: {e}")
+                    await _log_result(502, False, error_message=f"异常: {e}")
+                    if last_error_response:
                         return last_error_response
-                else:
-                    # 错误码不在禁用码当中，直接返回，无需重试
-                    log.error(f"[ANTIGRAVITY] 非流式请求失败，非重试错误码 (status={status_code}), 凭证: {current_file}, 响应: {error_text[:500] if error_text else '无'}")
-                    await record_api_call_error(current_file, status_code, None, model_name=model_name,
-                        error_message=error_text
-                    )
-                    await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
-                    return last_error_response
-            
-            # 统一处理重试
-            if need_retry:
-                log.info(f"[ANTIGRAVITY] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
-
-                switched, next_cred_task = await _switch_credential_for_retry(
-                    next_cred_task=next_cred_task,
-                    retry_interval=retry_interval,
-                    refresh_credential_fast=refresh_credential_fast,
-                    apply_cred_result=apply_cred_result,
-                    log_prefix="[ANTIGRAVITY]",
-                )
-                if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
-                    log.error("[ANTIGRAVITY] 重试时无可用凭证或令牌")
-                    return Response(
-                        content=json.dumps({"error": "当前无可用凭证"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
-                continue  # 重试
-
-        except Exception as e:
-            log.error(f"[ANTIGRAVITY] 非流式请求异常: {e}, 凭证: {current_file}")
-            if attempt < max_retries:
-                log.info(f"[ANTIGRAVITY] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
-                # 本次上游调用（异常）产生一条日志
-                await _log_result(500, False, error_message=f"异常: {e}")
-                await asyncio.sleep(retry_interval)
-                continue
-            else:
-                # 所有重试都失败，返回最后一次的错误（如果有）或500错误
-                log.error(f"[ANTIGRAVITY] 所有重试均失败，最后异常: {e}")
-                await _log_result(500, False, error_message=f"异常: {e}")
-                if last_error_response:
-                    return last_error_response
-                else:
-                    return Response(
-                        content=json.dumps({"error": f"非流式请求异常: {str(e)}"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
+                    else:
+                        return Response(
+                            content=json.dumps({"error": {"message": f"非流式请求异常: {str(e)}", "code": 502}}, ensure_ascii=False),
+                            status_code=502,
+                            media_type="application/json"
+                        )
+    finally:
+        _cancel_task(next_cred_task)
 
     # 所有重试都失败（for循环正常结束）——每次上游调用均已各自记录日志，
     # 这里不额外记录，直接返回最后一次的原始错误
@@ -937,8 +1022,8 @@ async def non_stream_request(
         return last_error_response
     else:
         return Response(
-            content=json.dumps({"error": "所有重试均失败"}),
-            status_code=500,
+            content=json.dumps({"error": {"message": "所有重试均失败", "code": 502}}, ensure_ascii=False),
+            status_code=502,
             media_type="application/json"
         )
 
@@ -954,7 +1039,8 @@ _MODEL_FAMILY_WHITELIST = ("claude", "gemini", "gpt", "argon")
 # fetchAvailableModels 每次调用都会消耗一次上游请求与一次凭证选取；
 # /v1/models、/v1beta/models 是客户端高频轮询端点，直接透传会放大配额消耗。
 # 这里对成功结果做 TTL 缓存（MODEL_LIST_CACHE_TTL 秒，0 关闭，默认 300）。
-_MODEL_LIST_CACHE: Dict[str, Any] = {"data": None, "expires": 0.0}
+_MODEL_LIST_CACHE: Dict[str, Any] = {"data": None, "expires": 0.0, "api_url": ""}
+_MODEL_LIST_LOCK = asyncio.Lock()
 
 
 def _get_model_list_cache_ttl() -> float:
@@ -968,6 +1054,7 @@ def invalidate_model_list_cache() -> None:
     """清空模型列表缓存（凭证变更等场景可手动调用）"""
     _MODEL_LIST_CACHE["data"] = None
     _MODEL_LIST_CACHE["expires"] = 0.0
+    _MODEL_LIST_CACHE["api_url"] = ""
 
 
 def _is_listable_model(model_id: str) -> bool:
@@ -985,134 +1072,128 @@ async def fetch_available_models() -> List[Dict[str, Any]]:
 
     成功结果做 TTL 缓存（MODEL_LIST_CACHE_TTL，默认 300 秒，0 关闭），
     避免 /v1/models 高频轮询直接透传到上游放大配额消耗。
-
-    Returns:
-        模型列表，格式为字典列表
-
-    Raises:
-        返回空列表如果获取失败
     """
-    # 命中缓存直接返回
     ttl = _get_model_list_cache_ttl()
-    if ttl > 0 and _MODEL_LIST_CACHE["data"] is not None and time.time() < _MODEL_LIST_CACHE["expires"]:
+    api_base_url = (await get_antigravity_api_url()).rstrip("/")
+    now = time.time()
+    if (
+        ttl > 0
+        and _MODEL_LIST_CACHE["data"] is not None
+        and _MODEL_LIST_CACHE["api_url"] == api_base_url
+        and now < _MODEL_LIST_CACHE["expires"]
+    ):
         return _MODEL_LIST_CACHE["data"]
 
-    # 获取凭证管理器和可用凭证
-    cred_result = await get_valid_credential()
-    if not cred_result:
-        log.error("[ANTIGRAVITY] No valid credentials available for fetching models")
-        return []
+    async with _MODEL_LIST_LOCK:
+        # 双重检查，避免并发击穿上游
+        api_base_url = (await get_antigravity_api_url()).rstrip("/")
+        now = time.time()
+        if (
+            ttl > 0
+            and _MODEL_LIST_CACHE["data"] is not None
+            and _MODEL_LIST_CACHE["api_url"] == api_base_url
+            and now < _MODEL_LIST_CACHE["expires"]
+        ):
+            return _MODEL_LIST_CACHE["data"]
 
-    current_file, credential_data = cred_result
-    access_token = credential_data.get("access_token") or credential_data.get("token")
+        cred_result = await get_valid_credential()
+        if not cred_result:
+            log.error("[ANTIGRAVITY] No valid credentials available for fetching models")
+            return []
 
-    if not access_token:
-        log.error(f"[ANTIGRAVITY] No access token in credential: {current_file}")
-        return []
+        current_file, credential_data = cred_result
+        access_token = credential_data.get("access_token") or credential_data.get("token")
 
-    # 构建请求头（模型可用性探测请求携带专用 purpose，对齐官方 UA 行为）
-    headers = build_antigravity_headers(
-        access_token, purpose="antigravity-model-availability-probe"
-    )
+        if not access_token:
+            log.error(f"[ANTIGRAVITY] No access token in credential: {current_file}")
+            return []
 
-    try:
-        # 使用 POST 请求获取模型列表
-        response = await post_async(
-            url=f"{await get_antigravity_api_url()}/v1internal:fetchAvailableModels",
-            json={},  # 空的请求体
-            headers=headers
+        # 构建请求头（模型可用性探测请求携带专用 purpose，对齐官方 UA 行为）
+        headers = build_antigravity_headers(
+            access_token, purpose="antigravity-model-availability-probe"
         )
 
-        if response.status_code == 200:
-            data = response.json()
-            log.debug(f"[ANTIGRAVITY] Raw models response: {json.dumps(data, ensure_ascii=False)[:500]}")
+        try:
+            response = await post_async(
+                url=f"{api_base_url}/v1internal:fetchAvailableModels",
+                json={},
+                headers=headers,
+                timeout=30.0,
+            )
 
-            # 转换为 OpenAI 格式的模型列表，使用 Model 类
-            model_list = []
-            current_timestamp = int(datetime.now(timezone.utc).timestamp())
+            if response.status_code == 200:
+                data = response.json()
+                if not isinstance(data, dict):
+                    log.error("[ANTIGRAVITY] Unexpected models response type (not dict)")
+                    return []
+                log.debug(f"[ANTIGRAVITY] Raw models response: {json.dumps(data, ensure_ascii=False)[:500]}")
 
-            if 'models' in data and isinstance(data['models'], dict):
-                # 遍历模型字典（应用过滤规则）
-                for model_id in data['models'].keys():
-                    if not _is_listable_model(model_id):
+                model_list: List[Dict[str, Any]] = []
+                seen_ids = set()
+                current_timestamp = int(datetime.now(timezone.utc).timestamp())
+                models_map = data.get("models") if isinstance(data.get("models"), dict) else {}
+
+                for model_id in models_map.keys():
+                    if not isinstance(model_id, str) or not _is_listable_model(model_id):
                         continue
-                    model = Model(
+                    if model_id in seen_ids:
+                        continue
+                    seen_ids.add(model_id)
+                    model_list.append(model_to_dict(Model(
                         id=model_id,
                         object='model',
                         created=current_timestamp,
                         owned_by='google'
-                    )
-                    model_list.append(model_to_dict(model))
-            # 添加额外的 claude-sonnet-4-6-thinking 模型
-            if "claude-sonnet-4-6" in data.get('models', {}):
-                model = Model(
-                    id='claude-sonnet-4-6-thinking',
-                    object='model',
-                    created=current_timestamp,
-                    owned_by='google'
-                )
-                model_list.append(model_to_dict(model))
-            # 添加额外的 claude-opus-4-6 模型
-            if "claude-opus-4-6-thinking" in data.get('models', {}):
-                claude_opus_model = Model(
-                    id='claude-opus-4-6',
-                    object='model',
-                    created=current_timestamp,
-                    owned_by='google'
-                )
-                model_list.append(model_to_dict(claude_opus_model))
+                    )))
 
-            log.info(f"[ANTIGRAVITY] Fetched {len(model_list)} available models")
+                # 补充兼容别名（避免重复）
+                if "claude-sonnet-4-6" in models_map and "claude-sonnet-4-6-thinking" not in seen_ids:
+                    seen_ids.add("claude-sonnet-4-6-thinking")
+                    model_list.append(model_to_dict(Model(
+                        id='claude-sonnet-4-6-thinking',
+                        object='model',
+                        created=current_timestamp,
+                        owned_by='google'
+                    )))
+                if "claude-opus-4-6-thinking" in models_map and "claude-opus-4-6" not in seen_ids:
+                    seen_ids.add("claude-opus-4-6")
+                    model_list.append(model_to_dict(Model(
+                        id='claude-opus-4-6',
+                        object='model',
+                        created=current_timestamp,
+                        owned_by='google'
+                    )))
 
-            # 成功结果写入 TTL 缓存（失败不缓存，下次请求重试上游）
-            if ttl > 0:
-                _MODEL_LIST_CACHE["data"] = model_list
-                _MODEL_LIST_CACHE["expires"] = time.time() + ttl
-            return model_list
-        else:
-            log.error(f"[ANTIGRAVITY] Failed to fetch models ({response.status_code}): {response.text[:500]}")
+                log.info(f"[ANTIGRAVITY] Fetched {len(model_list)} available models")
+
+                if ttl > 0:
+                    _MODEL_LIST_CACHE["data"] = model_list
+                    _MODEL_LIST_CACHE["expires"] = time.time() + ttl
+                    _MODEL_LIST_CACHE["api_url"] = api_base_url
+                return model_list
+            else:
+                classified = classify_upstream_error(
+                    response.status_code, response.text, dict(response.headers)
+                )
+                log.error(
+                    f"[ANTIGRAVITY] Failed to fetch models ({response.status_code}, "
+                    f"category={classified['category']}): {classified['log_body']}"
+                )
+                return []
+
+        except Exception as e:
+            log.error(f"[ANTIGRAVITY] Failed to fetch models: {e}")
+            log.error(f"[ANTIGRAVITY] Traceback: {traceback.format_exc()}")
             return []
-
-    except Exception as e:
-        log.error(f"[ANTIGRAVITY] Failed to fetch models: {e}")
-        log.error(f"[ANTIGRAVITY] Traceback: {traceback.format_exc()}")
-        return []
 
 
 async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str, Any]:
     """
     获取指定凭证的额度信息（使用 retrieveUserQuotaSummary 获取 weekly+5h 分组配额）
-
-    Args:
-        access_token: Antigravity 访问令牌
-        project_id: 凭证对应的项目 ID
-
-    Returns:
-        包含额度信息的字典，格式为：
-        {
-            "success": True/False,
-            "models": {
-                "bucket_id": {
-                    "remaining": 0.95,
-                    "resetTime": "12-20 10:30",
-                    "resetTimeRaw": "2025-12-20T02:30:00Z",
-                    "resetDays": 5,
-                    "window": "weekly",
-                    "group": "gemini 3 pro"
-                }
-            },
-            "minResetDays": 5,
-            "accountTier": "pro"/"normal",
-            "isPro": True/False,
-            "quotaGroups": [...],
-            "source": "retrieveUserQuotaSummary",
-            "error": "错误信息" (仅在失败时)
-        }
     """
-
     headers = build_antigravity_headers(access_token)
-
-    url = f"{await get_antigravity_api_url()}/v1internal:retrieveUserQuotaSummary"
+    api_base_url = (await get_antigravity_api_url()).rstrip("/")
+    url = f"{api_base_url}/v1internal:retrieveUserQuotaSummary"
     payload: Dict[str, Any] = {}
     if project_id:
         payload["project"] = project_id
@@ -1128,18 +1209,36 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
         )
 
         if response.status_code != 200:
-            error_text = response.text[:500]
-            log.error(f"[ANTIGRAVITY QUOTA] fetch_quota_info 失败: {response.status_code} - {error_text}")
-            return {"success": False, "error": f"API返回错误: {response.status_code} - {error_text}"}
+            classified = classify_upstream_error(
+                response.status_code, response.text, dict(response.headers)
+            )
+            log.error(
+                f"[ANTIGRAVITY QUOTA] fetch_quota_info 失败: {response.status_code} "
+                f"({classified['category']}) - {classified['log_body']}"
+            )
+            return {
+                "success": False,
+                "status_code": response.status_code,
+                "error_type": classified["category"],
+                "error": f"API返回错误 ({response.status_code}): {classified['summary']}",
+            }
 
         data = response.json()
+        if not isinstance(data, dict):
+            return {"success": False, "error": "配额响应格式异常"}
         log.debug(f"[ANTIGRAVITY QUOTA] Raw response: {json.dumps(data, ensure_ascii=False)[:500]}")
 
         # 解析分组配额（weekly + 5h 双窗口）
+        raw_groups = data.get("groups") if isinstance(data.get("groups"), list) else []
         quota_groups: List[Dict[str, Any]] = []
-        for g in data.get("groups", []):
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            raw_buckets = g.get("buckets") if isinstance(g.get("buckets"), list) else []
             buckets = []
-            for b in g.get("buckets", []):
+            for b in raw_buckets:
+                if not isinstance(b, dict):
+                    continue
                 buckets.append({
                     "bucketId": b.get("bucketId", ""),
                     "displayName": b.get("displayName", ""),
@@ -1154,15 +1253,21 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
                 "buckets": buckets,
             })
 
-        # 从分组配额中推断账号类型和重置天数
+        now = datetime.now(timezone.utc)
+
+        # 从非 5h/小时窗口的分组配额中推断账号类型和重置天数
         min_reset_days = None
         for group in quota_groups:
             for bucket in group.get("buckets", []):
+                window_lower = str(bucket.get("window") or "").lower()
+                if "5h" in window_lower or "hour" in window_lower:
+                    continue
                 reset_time = bucket.get("resetTime", "")
                 if reset_time:
                     try:
-                        reset_dt = datetime.fromisoformat(reset_time.replace('Z', '+00:00'))
-                        now = datetime.now(timezone.utc)
+                        reset_dt = datetime.fromisoformat(str(reset_time).replace('Z', '+00:00'))
+                        if reset_dt.tzinfo is None:
+                            reset_dt = reset_dt.replace(tzinfo=timezone.utc)
                         delta = reset_dt - now
                         reset_days = max(0, delta.days)
                         if min_reset_days is None or reset_days < min_reset_days:
@@ -1177,23 +1282,22 @@ async def fetch_quota_info(access_token: str, project_id: str = "") -> Dict[str,
         # 构建配额映射（从分组数据展开，兼容旧格式）
         quota_info: Dict[str, Dict[str, Any]] = {}
         for group in quota_groups:
-            group_name = group.get("displayName", "").lower()
-            for bucket in group.get("buckets", []):
-                bucket_id = bucket.get("bucketId", "")
+            group_name = str(group.get("displayName", "")).lower()
+            for idx, bucket in enumerate(group.get("buckets", [])):
+                bucket_id = str(bucket.get("bucketId") or bucket.get("displayName") or f"{group_name}:{idx}")
                 remaining = bucket.get("remainingFraction", 0)
                 reset_time = bucket.get("resetTime", "")
                 window = bucket.get("window", "")
 
-                # 转换为北京时间
                 reset_time_beijing = 'N/A'
                 reset_days = None
                 if reset_time:
                     try:
-                        utc_date = datetime.fromisoformat(reset_time.replace('Z', '+00:00'))
-                        # 转换为北京时间 (UTC+8)
-                        beijing_date = utc_date + timedelta(hours=8)
-                        reset_time_beijing = beijing_date.strftime('%m-%d %H:%M')
-                        now = datetime.now(timezone.utc)
+                        utc_date = datetime.fromisoformat(str(reset_time).replace('Z', '+00:00'))
+                        if utc_date.tzinfo is None:
+                            utc_date = utc_date.replace(tzinfo=timezone.utc)
+                        beijing_date = utc_date.astimezone(timezone(timedelta(hours=8)))
+                        reset_time_beijing = f"{beijing_date.strftime('%m-%d %H:%M')} (UTC+8)"
                         delta = utc_date - now
                         reset_days = max(0, delta.days)
                     except Exception as e:

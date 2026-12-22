@@ -15,7 +15,7 @@
 
 **Initial Installation**
 ```bash
-curl -o termux-install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/termux-install.sh" && chmod +x termux-install.sh && ./termux-install.sh
+curl -o termux-install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/termux-install.sh" && chmod +x termux-install.sh && ./termux-install.sh
 ```
 
 **Restart Service**
@@ -28,7 +28,7 @@ bash termux-start.sh
 
 **Initial Installation**
 ```powershell
-iex (iwr "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.ps1" -UseBasicParsing).Content
+iex (iwr "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.ps1" -UseBasicParsing).Content
 ```
 
 **Restart Service**
@@ -38,7 +38,7 @@ Double-click to execute `start.bat`
 
 **Initial Installation**
 ```bash
-curl -o install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
+curl -o install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/install.sh" && chmod +x install.sh && ./install.sh
 ```
 
 **Restart Service**
@@ -51,7 +51,7 @@ bash start.sh
 
 **Initial Installation**
 ```bash
-curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/agy2api/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
+curl -o darwin-install.sh "https://raw.githubusercontent.com/zhu748/lauagy/refs/heads/master/darwin-install.sh" && chmod +x darwin-install.sh && ./darwin-install.sh
 ```
 
 **Restart Service**
@@ -636,9 +636,9 @@ The panel frontend source lives in `frontend/` (React + Vite + Tailwind CSS):
 
 ```bash
 cd frontend
-npm install
+pnpm install
 npm run dev     # Development mode, port 3000, proxies backend API
-npm run build    # Build to dist/ (used in production)
+pnpm build    # Build to dist/ (used in production)
 ```
 
 The backend serves the compiled static files under `dist/` directly; no Node.js runtime required.

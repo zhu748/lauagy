@@ -10,6 +10,7 @@ Anti-Truncation Module - Synthetic Tool Call Approach
 参考: https://github.com/Xeltra233/Antigravity-anti-truncation-gateway
 """
 
+import copy
 import io
 import json
 import re
@@ -18,6 +19,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from fastapi import Response as FastAPIResponse
 from fastapi.responses import StreamingResponse
 
+from log import log
 from src.converter.thoughtSignature_fix import SKIP_THOUGHT_SIGNATURE_VALIDATOR
 
 # ==================== 合成工具配置 ====================
@@ -212,28 +214,34 @@ def extract_synthetic_content_from_response(
         - synthetic_content: 从 emit_answer 工具提取的文本内容
         - found_synthetic: 是否找到了合成工具调用
     """
-    # 解包 response 字段
-    if "response" in data:
+    if not isinstance(data, dict):
+        return "", False
+    if "response" in data and isinstance(data["response"], dict):
         data = data["response"]
 
     synthetic_content = ""
     found_synthetic = False
 
-    for candidate in data.get("candidates", []):
-        content = candidate.get("content", {})
-        parts = content.get("parts", [])
+    for candidate in data.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        content = candidate.get("content") or {}
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts") or []
         for part in parts:
             if not isinstance(part, dict):
                 continue
-            if "functionCall" in part:
+            if "functionCall" in part and isinstance(part["functionCall"], dict):
                 fc = part["functionCall"]
                 if fc.get("name") == SYNTHETIC_TOOL_NAME:
                     found_synthetic = True
                     args = fc.get("args", {})
                     if isinstance(args, dict):
-                        synthetic_content += args.get("content", "")
+                        val = args.get("content", "")
+                        if val is not None:
+                            synthetic_content += str(val)
                     elif isinstance(args, str):
-                        # 尝试解析 JSON 字符串
                         extracted = _extract_content_from_json_str(args)
                         if extracted is not None:
                             synthetic_content += extracted
@@ -286,16 +294,19 @@ def _extract_content_from_json_str(args_str: str) -> Optional[str]:
 
 def _chunk_has_real_function_call(data: Dict[str, Any]) -> bool:
     """判断 chunk 中是否携带真实（非 emit_answer）的 functionCall part。"""
-    if "response" in data:
+    if not isinstance(data, dict):
+        return False
+    if "response" in data and isinstance(data["response"], dict):
         data = data["response"]
-    for candidate in data.get("candidates", []):
-        content = candidate.get("content", {})
-        for part in content.get("parts", []):
-            if (
-                isinstance(part, dict)
-                and "functionCall" in part
-                and part["functionCall"].get("name") != SYNTHETIC_TOOL_NAME
-            ):
+    for candidate in data.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        content = candidate.get("content") or {}
+        if not isinstance(content, dict):
+            continue
+        for part in content.get("parts") or []:
+            fc = part.get("functionCall") if isinstance(part, dict) else None
+            if isinstance(fc, dict) and fc.get("name") != SYNTHETIC_TOOL_NAME:
                 return True
     return False
 
@@ -351,20 +362,22 @@ def build_text_chunk_from_synthetic(
     Returns:
         修改后的 chunk 数据，functionCall(emit_answer) 被替换为 text part
     """
-    # 解包 response 字段
-    has_response_wrapper = "response" in original_data
-    if has_response_wrapper:
-        inner_data = original_data["response"]
-    else:
-        inner_data = original_data
+    has_response_wrapper = "response" in original_data and isinstance(original_data["response"], dict)
+    inner_data = original_data["response"] if has_response_wrapper else original_data
 
     modified_inner = inner_data.copy()
     modified_candidates = []
 
-    for candidate in inner_data.get("candidates", []):
+    for candidate in inner_data.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            modified_candidates.append(candidate)
+            continue
         modified_candidate = candidate.copy()
-        content = candidate.get("content", {})
-        parts = content.get("parts", [])
+        content = candidate.get("content") or {}
+        if not isinstance(content, dict):
+            modified_candidates.append(modified_candidate)
+            continue
+        parts = content.get("parts") or []
 
         new_parts = []
         for part in parts:
@@ -372,16 +385,13 @@ def build_text_chunk_from_synthetic(
                 new_parts.append(part)
                 continue
 
-            if "functionCall" in part:
+            if "functionCall" in part and isinstance(part["functionCall"], dict):
                 fc = part["functionCall"]
                 if fc.get("name") == SYNTHETIC_TOOL_NAME:
-                    # 替换为文本 part
                     if synthetic_content:
                         new_parts.append({"text": synthetic_content})
-                    # 如果 content 为空，跳过此 part
                     continue
                 else:
-                    # 真实工具调用，保留
                     new_parts.append(part)
             else:
                 new_parts.append(part)
@@ -407,19 +417,14 @@ def build_text_chunk_from_synthetic(
 
 
 def _deep_copy_anti_truncation_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """payload 的浅层结构深拷贝（request / contents / messages / tools / toolConfig 层）。
-
-    AntiTruncationStreamProcessor 会在续传时向 contents / messages 追加
-    assistant 历史与续传指令，apply_anti_truncation 会向 tools /
-    systemInstruction 注入内容。若这些容器与调用方共享引用，注入与追加
-    会原地污染原始请求体，导致同一请求重试或多次续传时内容重复叠加。
-    这里用 json 往返做整体深拷贝，payload 均为可 JSON 序列化的请求体，
-    代价可接受。
-    """
+    """payload 的深拷贝，防止续传注入原地污染调用方请求体。"""
     try:
-        return json.loads(json.dumps(payload, ensure_ascii=False))
-    except (TypeError, ValueError):
-        return payload.copy()
+        return copy.deepcopy(payload)
+    except Exception:
+        try:
+            return json.loads(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return payload.copy()
 
 
 class AntiTruncationStreamProcessor:
@@ -436,14 +441,10 @@ class AntiTruncationStreamProcessor:
         max_attempts: int = 3,
     ):
         self.original_request_func = original_request_func
-        # 深拷贝 request/contents/messages：本类在续传时会向其中追加内容，
-        # 拷贝隔离后调用方的原始请求体（可能在重试等场景被复用）不受污染
         self.base_payload = _deep_copy_anti_truncation_payload(payload)
         self.max_attempts = max_attempts
         self.collected_content = io.StringIO()
         self.current_attempt = 0
-        # 整个请求期间是否有文本实时透传给客户端
-        # （异常兜底时判断 salvaged 文本是否已发过，避免重发）
         self.forwarded_any_text = False
 
     def _get_collected_text(self) -> str:
@@ -465,24 +466,18 @@ class AntiTruncationStreamProcessor:
 
         while self.current_attempt < self.max_attempts:
             self.current_attempt += 1
-
-            # 构建当前请求 payload
             current_payload = self._build_current_payload()
 
-            # 每轮流内状态：初始化放在 try 之外，流中断的异常路径需要访问
             found_synthetic = False
-            # 收集已实时透传给客户端的普通文本（供续传历史 / 异常抢救使用）
+            found_real_tool_call = False
             side_buffer = io.StringIO()
             last_finish_reason: Optional[str] = None
-            # finishReason 是否已透传给客户端（避免收尾时重复补发）
             finish_reason_forwarded = False
 
             try:
                 response = await self.original_request_func(current_payload)
 
                 if not isinstance(response, StreamingResponse):
-                    # 非流式响应（上游错误 JSON 等），包装为 SSE 格式输出
-                    # （聚合层只识别 data: 行，裸 JSON 会导致错误信息丢失）
                     raw = await self._handle_non_streaming_response(response)
                     if isinstance(raw, bytes):
                         yield f"data: {raw.decode('utf-8', errors='ignore').strip()}\n\n".encode("utf-8")
@@ -496,12 +491,10 @@ class AntiTruncationStreamProcessor:
                         yield line
                         continue
 
-                    # 处理上游生成器 yield 出 Response 对象的情况（错误响应）
                     if isinstance(line, FastAPIResponse):
-                        print(
+                        log.warning(
                             f"Anti-truncation: Received Response object from stream "
-                            f"(status={line.status_code}), treating as error",
-                            flush=True,
+                            f"(status={line.status_code}), treating as error"
                         )
                         error_chunk = {
                             "error": {
@@ -514,11 +507,10 @@ class AntiTruncationStreamProcessor:
                                 "code": line.status_code,
                             }
                         }
-                        yield f"data: {json.dumps(error_chunk)}\n\n".encode()
+                        yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
                         yield b"data: [DONE]\n\n"
                         return
 
-                    # 解码 bytes 为字符串
                     if isinstance(line, bytes):
                         line_str = line.decode("utf-8", errors="ignore").strip()
                     else:
@@ -528,26 +520,22 @@ class AntiTruncationStreamProcessor:
                         yield line
                         continue
 
-                    # 处理 SSE 格式的数据行
-                    if line_str.startswith("data: "):
-                        payload_str = line_str[6:]
+                    # 处理 SSE 格式的数据行（兼容 "data:" 后无空格）
+                    if line_str.startswith("data:"):
+                        payload_str = line_str[5:].strip()
 
-                        # 检查是否是 [DONE] 标记
-                        if payload_str.strip() == "[DONE]":
+                        if payload_str == "[DONE]":
                             if found_synthetic:
                                 if (
                                     last_finish_reason in TRUNCATION_FINISH_REASONS
                                     and self.current_attempt < self.max_attempts
                                 ):
-                                    # synthetic 内容被截断：不结束流，break 走
-                                    # 流末统一判定续传（side_buffer 由流末处理）
                                     break
-                                print(
+                                log.debug(
                                     f"Anti-truncation: outcome=synthetic_hit "
                                     f"(attempt {self.current_attempt}, "
                                     f"content length: {len(self._get_collected_text())}, "
-                                    f"finishReason: {last_finish_reason})",
-                                    flush=True,
+                                    f"finishReason: {last_finish_reason})"
                                 )
                                 side_buffer.close()
                                 self._clear_content()
@@ -635,20 +623,17 @@ class AntiTruncationStreamProcessor:
                                 finish_reason_forwarded = True
 
                         elif _chunk_has_real_function_call(data):
-                            # 真实工具调用，原样透传
+                            # 真实工具调用，原样透传且流末不再触发续传
+                            found_real_tool_call = True
                             chunk_finish = self._get_finish_reason(data)
                             if chunk_finish:
                                 last_finish_reason = chunk_finish
-                                # 原样透传的 chunk 自带 finishReason
                                 finish_reason_forwarded = True
                             yield line
 
                         else:
                             # 普通文本 chunk
                             if found_synthetic:
-                                # 已有合成工具调用：带 finishReason 的控制 chunk 透传
-                                # （Gemini 客户端靠 finishReason 判断流正常结束），
-                                # 但需清空其中的 text 避免重复内容；纯 text 内容 chunk 丢弃（防拼接）
                                 if self._has_finish_reason(data):
                                     last_finish_reason = self._get_finish_reason(data)
                                     finish_reason_forwarded = True
@@ -659,109 +644,86 @@ class AntiTruncationStreamProcessor:
                                     yield f"data: {json_str}\n\n".encode("utf-8")
                                 continue
                             else:
-                                # 模型未走合成工具、直接输出普通文本：
-                                # 实时透传给客户端（避免整流缓冲等待）
                                 text = self._extract_text_from_chunk(data)
                                 if text:
                                     side_buffer.write(text)
                                     self.forwarded_any_text = True
                                     if self._has_finish_reason(data):
-                                        # 文本与 finishReason 同 chunk：透传剥离
-                                        # finishReason 后的文本，收尾信号由流结束
-                                        # 逻辑统一决定补发
                                         stripped = self._strip_finish_reason(data)
                                         json_str = json.dumps(
                                             stripped, separators=(",", ":"), ensure_ascii=False
                                         )
                                         yield f"data: {json_str}\n\n".encode("utf-8")
                                     else:
-                                        # 纯文本内容 chunk：原样透传
                                         yield line
                                 chunk_finish = self._get_finish_reason(data)
                                 if chunk_finish:
                                     last_finish_reason = chunk_finish
-                                    # 收尾控制信号先暂扣，流结束后决定续传或补发
                                     continue
                                 if not text:
-                                    # 无文本无工具调用的空 chunk：透传（usage 等）
                                     yield line
                                 continue
 
                     else:
-                        # 非 data: 开头的行，直接传递
                         yield line
 
-                # 流结束（break 或正常结束）
                 side_text = side_buffer.getvalue()
                 side_buffer.close()
 
                 if found_synthetic:
                     if last_finish_reason in TRUNCATION_FINISH_REASONS and self.current_attempt < self.max_attempts:
-                        # ANY 强制后截断发生在 emit_answer 内部：
-                        # synthetic 内容不完整，继续续传补全
-                        print(
+                        log.debug(
                             f"Anti-truncation: outcome=synthetic_truncated "
                             f"(attempt {self.current_attempt} -> {self.current_attempt + 1}, "
                             f"content length: {len(self._get_collected_text())}, "
-                            f"finishReason: {last_finish_reason})",
-                            flush=True,
+                            f"finishReason: {last_finish_reason})"
                         )
                         continue
                     content_len = len(self._get_collected_text())
                     self._clear_content()
-                    print(
+                    log.debug(
                         f"Anti-truncation: outcome=synthetic_hit "
                         f"(attempt {self.current_attempt}, stream ended without [DONE], "
                         f"content length: {content_len}, "
-                        f"finishReason: {last_finish_reason})",
-                        flush=True,
+                        f"finishReason: {last_finish_reason})"
                     )
                     if not finish_reason_forwarded:
-                        # 流未自然收尾（无 finishReason chunk）：补发收尾信号
                         yield self._build_finish_reason_chunk()
                     yield b"data: [DONE]\n\n"
                     return
 
-                # 模型自然结束（STOP）且未调用合成工具：视为完整回答，不再续传
-                # （续传会让模型重发一遍已有内容，浪费上游请求且可能产生重复文本）
-                if last_finish_reason == "STOP":
-                    print(
-                        f"Anti-truncation: outcome=stop_plain_text "
+                # 自然结束（STOP）或已有真实工具调用：不触发续传
+                if last_finish_reason == "STOP" or found_real_tool_call:
+                    log.debug(
+                        f"Anti-truncation: outcome=complete "
                         f"(attempt {self.current_attempt}, "
-                        f"text length: {len(side_text)}, finishReason=STOP "
-                        "without synthetic tool call), treating as complete",
-                        flush=True)
-                    # 文本已实时透传，仅需补发被暂扣的 finishReason 收尾 chunk
+                        f"text length: {len(side_text)}, finishReason={last_finish_reason}, "
+                        f"real_tool_call={found_real_tool_call})"
+                    )
                     if not finish_reason_forwarded:
-                        yield self._build_finish_reason_chunk(last_finish_reason)
+                        yield self._build_finish_reason_chunk(last_finish_reason or "STOP")
                     self._clear_content()
                     yield b"data: [DONE]\n\n"
                     return
 
-                # 未收到合成工具调用
                 if side_text:
-                    # 有普通文本：已实时透传给客户端，无需再补发
                     self._append_content(side_text)
 
-                # 触发续传
                 if self.current_attempt < self.max_attempts:
                     accumulated_text = self._get_collected_text()
-                    print(
+                    log.debug(
                         f"Anti-truncation: outcome=continuation "
                         f"(attempt {self.current_attempt} -> {self.current_attempt + 1}, "
                         f"accumulated length: {len(accumulated_text)}, "
-                        f"last finishReason: {last_finish_reason})",
-                        flush=True,
+                        f"last finishReason: {last_finish_reason})"
                     )
                     continue
                 else:
-                    print(
+                    log.debug(
                         f"Anti-truncation: outcome=max_attempts_reached "
                         f"(attempt {self.current_attempt}, "
-                        f"forwarded text length: {len(side_text)})",
-                        flush=True,
+                        f"forwarded text length: {len(side_text)})"
                     )
-                    # 达到重试上限：补发 finishReason 收尾，让客户端正常结束
                     if side_text and not finish_reason_forwarded:
                         yield self._build_finish_reason_chunk(last_finish_reason or "STOP")
                     self._clear_content()
@@ -769,49 +731,40 @@ class AntiTruncationStreamProcessor:
                     return
 
             except Exception as e:
-                print(
+                log.warning(
                     f"Anti-truncation: outcome=error "
-                    f"(attempt {self.current_attempt}): {str(e)}",
-                    flush=True,
+                    f"(attempt {self.current_attempt}): {str(e)}"
                 )
 
-                # 异常中断：把本轮已收到的文本并入收集器，作为续传历史
-                # （否则续传请求不知道模型已输出到哪，可能从头重复输出）
                 try:
                     interrupted_text = side_buffer.getvalue()
                 except ValueError:
-                    # 正常路径已 close 后又抛错：文本此前已并入收集器
                     interrupted_text = ""
                 try:
                     side_buffer.close()
                 except ValueError:
                     pass
                 if interrupted_text:
-                    print(
+                    log.debug(
                         f"Anti-truncation: Stream interrupted, salvaging "
-                        f"{len(interrupted_text)} chars of buffered text into continuation history",
-                        flush=True,
+                        f"{len(interrupted_text)} chars of buffered text into continuation history"
                     )
                     self._append_content(interrupted_text)
 
                 if self.current_attempt >= self.max_attempts:
-                    # 重试额度用尽：已实时透传的文本不重复输出，仅补收尾信号
                     salvaged = self._get_collected_text()
                     self._clear_content()
                     if salvaged and self.forwarded_any_text:
-                        print(
+                        log.debug(
                             f"Anti-truncation: Max attempts reached after error, "
-                            f"salvaged text already forwarded (length: {len(salvaged)})",
-                            flush=True,
+                            f"salvaged text already forwarded (length: {len(salvaged)})"
                         )
                         if not finish_reason_forwarded:
                             yield self._build_finish_reason_chunk(last_finish_reason or "STOP")
                     elif salvaged:
-                        # 未透传过的内容（如合成工具收集的部分）：作为 fallback 输出
-                        print(
+                        log.debug(
                             f"Anti-truncation: Max attempts reached after error, "
-                            f"yielding salvaged text (length: {len(salvaged)})",
-                            flush=True,
+                            f"yielding salvaged text (length: {len(salvaged)})"
                         )
                         fallback_chunk = self._build_fallback_text_chunk(salvaged)
                         if fallback_chunk:
@@ -824,14 +777,18 @@ class AntiTruncationStreamProcessor:
                                 "code": 500,
                             }
                         }
-                        yield f"data: {json.dumps(error_chunk)}\n\n".encode()
+                        yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
                     yield b"data: [DONE]\n\n"
                     return
-                # 还有重试额度：继续下一轮续传
                 continue
+            finally:
+                try:
+                    if not side_buffer.closed:
+                        side_buffer.close()
+                except Exception:
+                    pass
 
-        # 所有尝试都失败
-        print("Anti-truncation: outcome=all_attempts_failed", flush=True)
+        log.warning("Anti-truncation: outcome=all_attempts_failed")
         self._clear_content()
         yield b"data: [DONE]\n\n"
 
@@ -840,10 +797,6 @@ class AntiTruncationStreamProcessor:
         if self.current_attempt == 1:
             return self.base_payload
 
-        # 后续请求，添加续传指令
-        # 深拷贝 request 层与 contents：续传时追加的 model 历史 / user 续传指令
-        # 不应写回 self.base_payload，否则下一次续传会在旧续传内容之上重复追加，
-        # 导致请求体逐轮膨胀（history 里出现多份 assistant 全文 + 多条续传指令）
         continuation_payload = dict(self.base_payload)
         request_data = dict(continuation_payload.get("request") or {})
         new_contents = [
@@ -851,12 +804,10 @@ class AntiTruncationStreamProcessor:
             for c in (request_data.get("contents") or [])
         ]
 
-        # 如果有收集到的内容，添加到对话中
         accumulated_text = self._get_collected_text()
         if accumulated_text:
             new_contents.append({"role": "model", "parts": [{"text": accumulated_text}]})
 
-        # 构建续写指令
         content_summary = ""
         if accumulated_text:
             if len(accumulated_text) > 200:
@@ -878,55 +829,72 @@ class AntiTruncationStreamProcessor:
         return continuation_payload
 
     def _extract_text_from_chunk(self, data: Dict[str, Any]) -> str:
-        """从 chunk 数据中提取普通文本内容"""
-        if "response" in data:
+        """从 chunk 数据中提取普通文本内容（排除 thought 思考块与非字符串值）"""
+        if not isinstance(data, dict):
+            return ""
+        if "response" in data and isinstance(data["response"], dict):
             data = data["response"]
 
         text = ""
-        for candidate in data.get("candidates", []):
-            content = candidate.get("content", {})
-            for part in content.get("parts", []):
-                if isinstance(part, dict) and "text" in part:
+        for candidate in data.get("candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if (
+                    isinstance(part, dict)
+                    and not part.get("thought")
+                    and isinstance(part.get("text"), str)
+                ):
                     text += part["text"]
         return text
 
     @staticmethod
     def _has_finish_reason(data: Dict[str, Any]) -> bool:
         """判断 chunk 是否携带 finishReason（控制信号 chunk）。"""
-        if "response" in data:
+        if not isinstance(data, dict):
+            return False
+        if "response" in data and isinstance(data["response"], dict):
             data = data["response"]
-        for candidate in data.get("candidates", []):
-            if candidate.get("finishReason"):
+        for candidate in data.get("candidates") or []:
+            if isinstance(candidate, dict) and candidate.get("finishReason"):
                 return True
         return False
 
     @staticmethod
     def _get_finish_reason(data: Dict[str, Any]) -> Optional[str]:
         """提取 chunk 中的 finishReason 值（无则 None）。"""
-        if "response" in data:
+        if not isinstance(data, dict):
+            return None
+        if "response" in data and isinstance(data["response"], dict):
             data = data["response"]
-        for candidate in data.get("candidates", []):
-            reason = candidate.get("finishReason")
-            if reason:
-                return reason
+        for candidate in data.get("candidates") or []:
+            if isinstance(candidate, dict):
+                reason = candidate.get("finishReason")
+                if reason:
+                    return reason
         return None
 
     @staticmethod
     def _strip_text_parts(data: Dict[str, Any]) -> Dict[str, Any]:
-        """移除 chunk 中所有 text part 的文本内容（保留 finishReason 等控制字段）。
-
-        用于 found_synthetic 后透传 finishReason chunk 时，避免重复输出文本。
-        """
-        has_wrapper = "response" in data
+        """移除 chunk 中所有 text part 的文本内容（保留 finishReason 等控制字段）。"""
+        has_wrapper = "response" in data and isinstance(data["response"], dict)
         inner = data["response"] if has_wrapper else data
 
         modified_inner = inner.copy()
         modified_candidates = []
-        for candidate in inner.get("candidates", []):
+        for candidate in inner.get("candidates") or []:
+            if not isinstance(candidate, dict):
+                modified_candidates.append(candidate)
+                continue
             modified_candidate = candidate.copy()
-            content = candidate.get("content", {})
-            parts = content.get("parts", [])
-            # 过滤掉所有 text part（保留 functionCall 等其他 part，虽然此处通常为空）
+            content = candidate.get("content") or {}
+            if not isinstance(content, dict):
+                modified_candidates.append(modified_candidate)
+                continue
+            parts = content.get("parts") or []
             new_parts = [
                 part for part in parts
                 if not (isinstance(part, dict) and "text" in part)
@@ -946,12 +914,12 @@ class AntiTruncationStreamProcessor:
     @staticmethod
     def _strip_finish_reason(data: Dict[str, Any]) -> Dict[str, Any]:
         """移除 chunk 中所有 candidate 的 finishReason（保留 text part 供透传）。"""
-        has_wrapper = "response" in data
+        has_wrapper = "response" in data and isinstance(data["response"], dict)
         inner = data["response"] if has_wrapper else data
 
         modified_inner = inner.copy()
         modified_candidates = []
-        for candidate in inner.get("candidates", []):
+        for candidate in inner.get("candidates") or []:
             if not isinstance(candidate, dict) or "finishReason" not in candidate:
                 modified_candidates.append(candidate)
                 continue

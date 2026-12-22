@@ -24,6 +24,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    event,
     func,
     inspect,
     select,
@@ -34,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from log import log
+from src.upstream_errors import DEFAULT_ANTIGRAVITY_API_URL, is_locked_sandbox_url
 
 
 # ====================== ORM 模型 ======================
@@ -60,7 +62,7 @@ class AntigravityCredential(Base):
     # 状态字段
     disabled: Mapped[bool] = mapped_column(Boolean, default=False)
     error_codes: Mapped[str] = mapped_column(Text, default="[]")
-    error_messages: Mapped[str] = mapped_column(Text, default="[]")
+    error_messages: Mapped[str] = mapped_column(Text, default="{}")
     last_success: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     # 模型级冷却 (JSON: {model_name: cooldown_timestamp})
@@ -211,9 +213,8 @@ class Database:
             if self._initialized:
                 return
 
-            postgres_uri = os.getenv("POSTGRESQL_URI", "")
-            credentials_dir = os.getenv("CREDENTIALS_DIR", "./creds")
-            os.makedirs(credentials_dir, exist_ok=True)
+            postgres_uri = os.getenv("POSTGRESQL_URI", "").strip()
+            credentials_dir = os.getenv("CREDENTIALS_DIR", "./creds").strip() or "./creds"
 
             if postgres_uri:
                 # PostgreSQL（postgres:// 或 postgresql:// -> postgresql+asyncpg://）
@@ -227,6 +228,7 @@ class Database:
                 self._engine = create_async_engine(dsn, pool_size=5, max_overflow=5, pool_pre_ping=True)
                 self._backend_type = "postgresql"
             else:
+                os.makedirs(credentials_dir, exist_ok=True)
                 # SQLite 默认
                 db_path = os.path.join(credentials_dir, "credentials.db")
                 self._engine = create_async_engine(
@@ -239,7 +241,6 @@ class Database:
                     connect_args={"timeout": 30},
                 )
                 # WAL + NORMAL：读写并发 + 减少每次提交的 fsync（PRAGMA 需在连接建立后执行）
-                from sqlalchemy import event
 
                 @event.listens_for(self._engine.sync_engine, "connect")
                 def _set_sqlite_pragma(dbapi_conn, conn_record):
@@ -301,6 +302,34 @@ class Database:
         await self._safe_migration_step("补充缺失列", self._migrate_add_missing_columns)
         await self._safe_migration_step("放宽多余 NOT NULL 列", self._migrate_relax_extra_not_null)
         await self._safe_migration_step("建表", self._create_tables)
+        await self._safe_migration_step("迁移遗留配置端点", self._migrate_legacy_sandbox_endpoint)
+
+    def _migrate_legacy_sandbox_endpoint(self, sync_conn) -> None:
+        """自动将数据库中遗留的已锁定 sandbox 端点迁移至官方公共端点。"""
+        inspector = inspect(sync_conn)
+        if not inspector.has_table(ConfigItem.__tablename__):
+            return
+        row = sync_conn.execute(
+            text("SELECT value FROM config WHERE key = :k"),
+            {"k": "antigravity_api_url"},
+        ).first()
+        if not row or not row[0]:
+            return
+        raw_val = row[0]
+        try:
+            parsed = json.loads(raw_val)
+        except (json.JSONDecodeError, TypeError):
+            parsed = raw_val
+        if isinstance(parsed, str) and is_locked_sandbox_url(parsed):
+            new_val = _dump_json(DEFAULT_ANTIGRAVITY_API_URL)
+            sync_conn.execute(
+                text("UPDATE config SET value = :v, updated_at = :ts WHERE key = :k"),
+                {"v": new_val, "ts": time.time(), "k": "antigravity_api_url"},
+            )
+            log.warning(
+                f"检测到数据库遗留已锁定的 sandbox 端点 ({parsed})，"
+                f"已自动迁移为官方端点 {DEFAULT_ANTIGRAVITY_API_URL}"
+            )
 
     def _migrate_drop_legacy_table(self, sync_conn) -> None:
         """删除 filename 键的旧版凭证表（键结构变更，数据无法迁移）"""
@@ -375,7 +404,7 @@ class Database:
                     "旧版本/其他部署创建），已自动放宽为可空"
                 )
             else:
-                legacy_name = f"{table.name}_legacy_{int(time.time())}"
+                legacy_name = f"{table.name}_legacy_{time.time_ns()}"
                 sync_conn.execute(text(f'ALTER TABLE "{table.name}" RENAME TO "{legacy_name}"'))
                 # 旧表的命名索引跟随重命名仍占用索引名，必须先删除，
                 # 否则新表创建同名索引（idx_ag_disabled 等）会冲突
@@ -646,7 +675,7 @@ class Database:
         """更新凭证状态字段"""
         json_fields = {"error_codes", "error_messages", "model_cooldowns"}
         float_fields = {"last_success"}
-        str_fields = {"user_email", "tier", "project_id"}
+        str_fields = {"tier", "project_id"}
         bool_fields = {"disabled"}
         async with self.session() as s:
             values: Dict[str, Any] = {}
@@ -682,10 +711,10 @@ class Database:
             return {
                 "disabled": bool(row.disabled),
                 "error_codes": _load_json(row.error_codes, []),
-                "last_success": row.last_success or time.time(),
+                "last_success": row.last_success,
                 "email": row.email,
                 "model_cooldowns": _load_json(row.model_cooldowns, {}),
-                "tier": row.tier or "pro",
+                "tier": row.tier or "",
                 "project_id": row.project_id or "",
             }
 
@@ -770,9 +799,9 @@ class Database:
                     "email": row.email,
                     "disabled": bool(row.disabled),
                     "error_codes": error_codes,
-                    "last_success": row.last_success or current_time,
+                    "last_success": row.last_success,
                     "model_cooldowns": active_cooldowns,
-                    "tier": row.tier or "pro",
+                    "tier": row.tier or "",
                     "project_id": row.project_id or "",
                 }
                 if tier_filter and tier_filter in ("free", "pro", "ultra"):
@@ -815,7 +844,7 @@ class Database:
                     "refresh_token": r.refresh_token or "",
                     "access_token": r.access_token or "",
                     "expiry": r.expiry or "",
-                    "tier": r.tier or "pro",
+                    "tier": r.tier or "",
                     "project_id": r.project_id or "",
                 }
                 for r in rows
@@ -828,12 +857,14 @@ class Database:
                 select(AntigravityCredential).where(AntigravityCredential.email == email)
             )
             if row:
+                raw_msgs = _load_json(row.error_messages, {})
+                error_messages = raw_msgs if isinstance(raw_msgs, dict) else {}
                 return {
                     "email": email,
                     "error_codes": _load_json(row.error_codes, []),
-                    "error_messages": _load_json(row.error_messages, []),
+                    "error_messages": error_messages,
                 }
-            return {"email": email, "error_codes": [], "error_messages": []}
+            return {"email": email, "error_codes": [], "error_messages": {}}
 
     # ---------- 模型级冷却 ----------
 
@@ -852,6 +883,8 @@ class Database:
             if not row:
                 return False
             cooldowns = _load_json(row.model_cooldowns, {})
+            if not isinstance(cooldowns, dict):
+                cooldowns = {}
             if cooldown_until is None:
                 cooldowns.pop(cd_group, None)
             else:
@@ -864,6 +897,7 @@ class Database:
         self, email: str, model_name: Optional[str] = None
     ) -> None:
         """成功调用后的条件写入（清除错误 + 该模型家族的CD）"""
+        now = time.time()
         async with self.session() as s:
             row = await s.scalar(
                 select(AntigravityCredential).where(AntigravityCredential.email == email)
@@ -874,16 +908,20 @@ class Database:
             if _load_json(row.error_codes, []):
                 row.error_codes = "[]"
                 row.error_messages = "{}"
-                row.last_success = time.time()
-                row.updated_at = time.time()
+                row.last_success = now
+                row.updated_at = now
+                changed = True
+            elif row.last_success is None or (now - row.last_success) >= 60.0:
+                row.last_success = now
+                row.updated_at = now
                 changed = True
             if model_name:
                 cd_group = get_cooldown_group(model_name)
                 cooldowns = _load_json(row.model_cooldowns, {})
-                if cd_group in cooldowns:
+                if isinstance(cooldowns, dict) and cd_group in cooldowns:
                     cooldowns.pop(cd_group)
                     row.model_cooldowns = _dump_json(cooldowns)
-                    row.updated_at = time.time()
+                    row.updated_at = now
                     changed = True
             if changed:
                 log.debug(f"Recorded success for {email} (model={model_name})")
@@ -902,12 +940,19 @@ class Database:
 
     async def reload_config_cache(self) -> None:
         self._ensure_initialized()
-        self._config_cache.clear()
-        await self._load_config_cache()
+        new_cache: Dict[str, Any] = {}
+        async with self.session() as s:
+            rows = (await s.scalars(select(ConfigItem))).all()
+            for item in rows:
+                try:
+                    new_cache[item.key] = json.loads(item.value)
+                except (json.JSONDecodeError, TypeError):
+                    new_cache[item.key] = item.value
+        self._config_cache = new_cache
         log.info("Config cache reloaded from database")
 
     async def set_config(self, key: str, value: Any) -> bool:
-        """设置配置（写库 + 更新缓存）"""
+        """设置配置（事务提交成功后再更新缓存）"""
         async with self.session() as s:
             item = await s.get(ConfigItem, key)
             serialized = _dump_json(value)
@@ -916,8 +961,8 @@ class Database:
                 item.updated_at = time.time()
             else:
                 s.add(ConfigItem(key=key, value=serialized))
-            self._config_cache[key] = value
-            return True
+        self._config_cache[key] = value
+        return True
 
     async def get_all_config(self) -> Dict[str, Any]:
         self._ensure_initialized()
@@ -1155,6 +1200,7 @@ async def get_database() -> Database:
 async def close_database() -> None:
     """关闭全局数据库"""
     global _database
-    if _database:
-        await _database.close()
-        _database = None
+    async with _database_lock:
+        if _database:
+            await _database.close()
+            _database = None

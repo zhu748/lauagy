@@ -22,6 +22,7 @@ from config import (
     get_sensitive_word_filter,
     rewrite_model_name,
 )
+from log import log
 from src.converter.thoughtSignature_fix import SKIP_THOUGHT_SIGNATURE_VALIDATOR
 
 # ==================== 常量配置 ====================
@@ -96,7 +97,7 @@ def _clean_parameters_json_schema(
     schema_id = id(schema)
     if schema_id in visited:
         return {"type": "object", "description": "circular reference"}
-    visited.add(schema_id)
+    visited = visited | {schema_id}
 
     ref_key = "$ref" if "$ref" in schema else ("ref" if "ref" in schema else None)
     if ref_key:
@@ -594,10 +595,17 @@ def prepare_image_generation_request(
             image_config["imageSize"] = image_size
 
     request_body["model"] = IMAGE_BASE_MODEL  # 统一使用基础模型名
-    request_body["generationConfig"] = {
-        "candidateCount": 1,
-        "imageConfig": image_config
-    }
+    existing_gen_cfg = request_body.get("generationConfig")
+    merged_gen_cfg = dict(existing_gen_cfg) if isinstance(existing_gen_cfg, dict) else {}
+    merged_gen_cfg.setdefault("candidateCount", 1)
+    existing_img_cfg = merged_gen_cfg.get("imageConfig")
+    if isinstance(existing_img_cfg, dict):
+        combined_img_cfg = dict(existing_img_cfg)
+        combined_img_cfg.update(image_config)
+        merged_gen_cfg["imageConfig"] = combined_img_cfg
+    else:
+        merged_gen_cfg["imageConfig"] = image_config
+    request_body["generationConfig"] = merged_gen_cfg
 
     # 移除不需要的字段
     for key in ("systemInstruction", "tools", "toolConfig"):
@@ -660,7 +668,9 @@ def resolve_profile(model: str) -> ModelProfile:
             upstream = "claude-opus-4-6-thinking"
         elif "claude-sonnet-4-6-thinking" in lower:
             upstream = "claude-sonnet-4-6"
-        return ModelProfile("claude", upstream, think)
+        # 根据映射后的真实上游模型 ID 决定是否启用 budget 思考，避免 4.6 映射后模式反转
+        upstream_think = "budget" if "think" in upstream.lower() else "none"
+        return ModelProfile("claude", upstream, upstream_think)
 
     if "gemini-4" in lower:
         return ModelProfile("gemini4", _UPSTREAM_ALIASES.get(lower, model), "route")
@@ -678,14 +688,24 @@ def _apply_thinking(profile: ModelProfile, generation_config: Dict[str, Any], re
     if profile.thinking == "none":
         return
 
-    thinking_config = dict(generation_config.get("thinkingConfig") or {})
+    raw_tc = generation_config.get("thinkingConfig")
+    thinking_config = dict(raw_tc) if isinstance(raw_tc, dict) else {}
     thinking_config.pop("thinkingLevel", None)
     if profile.thinking == "route":
         # 思考深度由模型 ID 决定，level/budget 会与之冲突
         thinking_config.pop("thinkingBudget", None)
+        thinking_config["includeThoughts"] = return_thoughts
     else:  # "budget"
-        thinking_config["thinkingBudget"] = profile.thinking_budget
-    thinking_config["includeThoughts"] = return_thoughts
+        # 尊重调用方显式传入的 thinkingBudget（含 0 = 关闭思考）
+        explicit_budget = thinking_config.get("thinkingBudget")
+        if explicit_budget is None:
+            thinking_config["thinkingBudget"] = profile.thinking_budget
+            thinking_config["includeThoughts"] = return_thoughts
+        elif isinstance(explicit_budget, (int, float)) and explicit_budget <= 0:
+            thinking_config["thinkingBudget"] = 0
+            thinking_config["includeThoughts"] = False
+        else:
+            thinking_config["includeThoughts"] = return_thoughts
     generation_config["thinkingConfig"] = thinking_config
 
 
@@ -929,7 +949,7 @@ async def normalize_antigravity_request(
         if profile.no_prefill:
             contents, removed = _strip_trailing_model_turns(contents)
             if removed:
-                print(f"[ANTIGRAVITY] {upstream} 禁用预填充，移除了 {removed} 条末尾 model 消息", flush=True)
+                log.warning(f"[ANTIGRAVITY] {upstream} 禁用预填充，移除了 {removed} 条末尾 model 消息")
 
         if profile.family == "claude":
             contents = _prepare_claude_history(contents, generation_config)
@@ -950,8 +970,8 @@ async def normalize_antigravity_request(
     result["safetySettings"] = DEFAULT_SAFETY_SETTINGS
 
     if generation_config:
-        generation_config["maxOutputTokens"] = MAX_OUTPUT_TOKENS
-        generation_config["topK"] = TOP_K
+        generation_config.setdefault("maxOutputTokens", MAX_OUTPUT_TOKENS)
+        generation_config.setdefault("topK", TOP_K)
         result["generationConfig"] = generation_config
 
     return result

@@ -28,35 +28,43 @@ def new_request_id() -> str:
 # 内存队列：请求热路径只做 append（O(1)），后台任务批量写库
 _pending_logs: list = []
 _queue_lock = asyncio.Lock()
-# 后台批量刷新任务（应用启动后首次写入时惰性创建）
 _flush_task: Optional[asyncio.Task] = None
-# 批量落库的间隔（秒）；缓冲区满时立即触发刷新
+_urgent_flush_task: Optional[asyncio.Task] = None
 _FLUSH_INTERVAL = 2.0
-# 缓冲区上限（超过立即批量落库，防止异常高峰下内存增长）
 _MAX_PENDING = 500
+_MAX_RETRY_REQUEUE = 1000
 
 
 async def _flush_pending_logs() -> None:
-    """将待写日志批量落库（单事务批量插入；失败回退为逐条写入，不影响主流程）"""
+    """将待写日志批量落库（单事务批量插入；异常时回填有限条数避免直接丢弃）"""
     global _pending_logs
     async with _queue_lock:
+        if not _pending_logs:
+            return
         batch = _pending_logs
         _pending_logs = []
-    if not batch:
-        return
 
-    database = await get_database()
-    await database.insert_usage_logs_batch(batch)
+    try:
+        database = await get_database()
+        await database.insert_usage_logs_batch(batch)
+    except Exception as e:
+        log.warning(f"请求日志批量落库失败，将保留待重试: {e}")
+        async with _queue_lock:
+            combined = batch + _pending_logs
+            _pending_logs = combined[-_MAX_RETRY_REQUEUE:]
 
 
 async def _flush_loop() -> None:
     """后台定时批量落库循环"""
-    while True:
-        await asyncio.sleep(_FLUSH_INTERVAL)
-        try:
-            await _flush_pending_logs()
-        except Exception as e:
-            log.debug(f"请求日志批量落库异常: {e}")
+    try:
+        while True:
+            await asyncio.sleep(_FLUSH_INTERVAL)
+            try:
+                await _flush_pending_logs()
+            except Exception as e:
+                log.debug(f"请求日志批量落库异常: {e}")
+    except asyncio.CancelledError:
+        raise
 
 
 def _ensure_flush_loop() -> None:
@@ -64,7 +72,6 @@ def _ensure_flush_loop() -> None:
     global _flush_task
     if _flush_task is None or _flush_task.done():
         try:
-            # get_event_loop 在 Python 3.12+ 已废弃，且无运行循环时会告警
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
@@ -76,14 +83,32 @@ async def flush_usage_logs() -> None:
     await _flush_pending_logs()
 
 
+async def shutdown_usage_logs() -> None:
+    """取消后台定时刷新任务（关停时在 flush_usage_logs 之前调用）。"""
+    global _flush_task, _urgent_flush_task
+    for task in (_flush_task, _urgent_flush_task):
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+    _flush_task = None
+    _urgent_flush_task = None
+
+
 def _enqueue_log(entry: Dict[str, Any]) -> None:
-    """入队一条日志；缓冲区超限时调度一次批量落库（持有任务引用防止被 GC）"""
+    """入队一条日志；缓冲区超限时最多调度一个并发落库任务"""
+    global _urgent_flush_task
     _pending_logs.append(entry)
-    if len(_pending_logs) >= _MAX_PENDING:
+    if len(_pending_logs) >= _MAX_PENDING and (
+        _urgent_flush_task is None or _urgent_flush_task.done()
+    ):
         try:
-            create_background_task(_flush_pending_logs())
+            _urgent_flush_task = create_background_task(_flush_pending_logs())
         except RuntimeError:
-            # 无运行中的事件循环（理论上不会发生）：交由定时任务兜底
             pass
 
 

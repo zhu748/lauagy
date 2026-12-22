@@ -2,7 +2,10 @@
 认证路由模块 - 处理 /auth/* 相关的HTTP请求
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+import time
+from collections import defaultdict, deque
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from log import log
@@ -25,17 +28,43 @@ from src.utils import issue_panel_session_token, verify_panel_token
 # 创建路由器
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+# 登录失败限流：同 IP 5 分钟内最多 10 次失败
+_LOGIN_FAIL_WINDOW = 300.0
+_LOGIN_FAIL_MAX = 10
+_login_failures: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _check_login_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    q = _login_failures[client_ip]
+    while q and (now - q[0]) > _LOGIN_FAIL_WINDOW:
+        q.popleft()
+    if len(q) >= _LOGIN_FAIL_MAX:
+        raise HTTPException(status_code=429, detail="登录尝试过于频繁，请 5 分钟后再试")
+
+
+def _record_login_failure(client_ip: str) -> None:
+    now = time.monotonic()
+    q = _login_failures[client_ip]
+    while q and (now - q[0]) > _LOGIN_FAIL_WINDOW:
+        q.popleft()
+    q.append(now)
+
 
 @router.post("/login")
-async def login(request: LoginRequest):
+async def login(request: LoginRequest, http_request: Request):
     """用户登录（签发 24 小时有效期的 HMAC 签名会话令牌，不再回传密码本身）"""
+    client_ip = http_request.client.host if http_request.client else "unknown"
     try:
+        _check_login_rate_limit(client_ip)
         if await verify_password(request.password):
+            _login_failures.pop(client_ip, None)
             # 会话令牌与密码解耦：泄露令牌不等于泄露长期密码
             return JSONResponse(
                 content={"token": await issue_panel_session_token(), "message": "登录成功"}
             )
         else:
+            _record_login_failure(client_ip)
             raise HTTPException(status_code=401, detail="密码错误")
     except HTTPException:
         raise
@@ -142,9 +171,9 @@ async def auth_callback_url(request: AuthCallbackUrlRequest, token: str = Depend
         if not request.callback_url or not request.callback_url.startswith(("http://", "https://")):
             raise HTTPException(status_code=400, detail="请提供有效的回调URL")
 
-        # 从回调URL完成认证
+        # 从回调URL完成认证（校验 user_session 归属）
         result = await complete_auth_flow_from_callback_url(
-            request.callback_url, request.project_id
+            request.callback_url, request.project_id, token if token else None
         )
 
         if result["success"]:

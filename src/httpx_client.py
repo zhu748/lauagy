@@ -37,7 +37,17 @@ _UNSAFE_RESPONSE_HEADERS = frozenset({
     "connection",
     "keep-alive",
     "content-discovery",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "upgrade",
 })
+
+# 默认流式请求超时（避免上游挂起导致连接永久占用）
+DEFAULT_STREAM_TIMEOUT = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0)
+# 代理热更新后延迟关闭旧客户端的宽限期（秒），避免中断在途流式请求
+_STALE_CLIENT_CLOSE_DELAY = 60.0
 
 
 def safe_response_headers(headers) -> Dict[str, str]:
@@ -62,10 +72,18 @@ async def _build_client(proxy_url: Optional[str]) -> httpx.AsyncClient:
     return httpx.AsyncClient(**client_kwargs)
 
 
-async def _safe_aclose(client: httpx.AsyncClient) -> None:
-    """安全关闭客户端，异常仅告警"""
+async def _safe_aclose(client: httpx.AsyncClient, delay: float = 0.0) -> None:
+    """安全关闭客户端（可选宽限延迟），异常仅告警"""
     try:
+        if delay > 0:
+            await asyncio.sleep(delay)
         await client.aclose()
+    except asyncio.CancelledError:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+        raise
     except Exception as e:
         log.warning(f"关闭旧 httpx 客户端失败: {e}")
 
@@ -92,7 +110,7 @@ async def _get_shared_client() -> httpx.AsyncClient:
             if fp == fingerprint:
                 return client
 
-        # 代理热更新：指纹不匹配的旧客户端移出并异步关闭
+        # 代理热更新：指纹不匹配的旧客户端移出并延迟关闭
         stale: List[httpx.AsyncClient] = []
         kept: List[Tuple[str, httpx.AsyncClient]] = []
         for fp, client in _shared_clients:
@@ -105,10 +123,10 @@ async def _get_shared_client() -> httpx.AsyncClient:
         new_client = await _build_client(proxy_url)
         _shared_clients.append((fingerprint, new_client))
 
-        # 惰性关闭旧客户端，不阻塞当前请求（持有任务引用防止被 GC 中途取消）
+        # 宽限延迟后惰性关闭旧客户端，避免中断在途请求（持有任务引用防止被 GC 取消）
         for old in stale:
             try:
-                create_background_task(_safe_aclose(old))
+                create_background_task(_safe_aclose(old, delay=_STALE_CLIENT_CLOSE_DELAY))
             except Exception as e:
                 log.warning(f"调度旧客户端关闭失败: {e}")
 
@@ -154,12 +172,13 @@ async def stream_post_async(
     body: Dict[str, Any],
     native: bool = False,
     headers: Optional[Dict[str, str]] = None,
+    timeout: Optional[Any] = DEFAULT_STREAM_TIMEOUT,
     **kwargs,
 ):
     """流式异步POST请求"""
     client = await _get_shared_client()
     async with client.stream(
-        "POST", url, json=body, headers=headers, **kwargs
+        "POST", url, json=body, headers=headers, timeout=timeout, **kwargs
     ) as r:
         # 错误直接返回（过滤与已解压 body 矛盾的响应头，避免客户端按 gzip 解码明文失败）
         if r.status_code != 200:

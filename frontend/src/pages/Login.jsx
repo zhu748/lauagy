@@ -48,12 +48,14 @@ export default function Login({ onSuccess }) {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-sm font-medium text-gray-300 mb-2">
+              <label htmlFor="panel-password" className="block text-sm font-medium text-gray-300 mb-2">
                 密码
               </label>
               <div className="relative">
                 <input
+                  id="panel-password"
                   type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full px-4 py-3 bg-dark-800 border border-dark-600 rounded-lg text-white placeholder-gray-500 pr-12"
@@ -62,6 +64,7 @@ export default function Login({ onSuccess }) {
                 />
                 <button
                   type="button"
+                  aria-label={showPassword ? "隐藏密码" : "显示密码"}
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-300"
                 >

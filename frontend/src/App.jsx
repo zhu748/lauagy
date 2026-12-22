@@ -21,9 +21,24 @@ import Logs from "./pages/Logs";
 
 export default function App() {
   const [loggedIn, setLoggedIn] = useState(() => !!localStorage.getItem("panelToken"));
-  const [activeTab, setActiveTab] = useState("oauth");
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      return localStorage.getItem("panelActiveTab") || "oauth";
+    } catch {
+      return "oauth";
+    }
+  });
   const [version, setVersion] = useState(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const handleTabChange = (tabId) => {
+    setActiveTab(tabId);
+    try {
+      localStorage.setItem("panelActiveTab", tabId);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const checkUpdate = () => {
     setCheckingUpdate(true);
@@ -35,11 +50,12 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!loggedIn) return;
     api
       .get("/version/info")
       .then((res) => setVersion(res.data))
       .catch(() => {});
-  }, []);
+  }, [loggedIn]);
 
   const logout = () => {
     localStorage.removeItem("panelToken");
@@ -63,7 +79,7 @@ export default function App() {
   return (
     <div className="min-h-screen">
       {/* 导航栏 */}
-      <nav className="bg-dark-900 border-b border-dark-700 sticky top-0 z-10">
+      <nav className="bg-dark-900 border-b border-dark-700 sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-4 py-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -84,15 +100,23 @@ export default function App() {
           </div>
 
           {/* Tab 导航 */}
-          <div className="flex items-center gap-1 sm:gap-2 mt-4 overflow-x-auto pb-1">
+          <div
+            role="tablist"
+            aria-label="管理面板导航"
+            className="flex items-center gap-1 sm:gap-2 mt-4 overflow-x-auto pb-1"
+          >
             {tabs.map((tab) => {
               const Icon = tab.icon;
+              const isSelected = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => handleTabChange(tab.id)}
                   className={`px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg whitespace-nowrap flex items-center gap-1.5 transition-colors ${
-                    activeTab === tab.id
+                    isSelected
                       ? "bg-purple-600 text-white"
                       : "text-gray-400 hover:text-white hover:bg-dark-700"
                   }`}

@@ -1,18 +1,15 @@
-import { Loader2, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
+import { AlertTriangle, Eye, EyeOff, Loader2, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
 import api from "../api";
 
-// 错误码输入：编辑期间保留原始文本，仅在按键时把已解析的数组回写配置（保证保存时取到最新值），
-// 失焦时再归一化显示。原实现在每次按键即时解析并回写数组，导致分隔符与未成形的中间输入被即时
-// 过滤/截断，无法输入多个错误码，也无法输入小于 100 的中间数字。
+// 错误码输入：编辑期间保留原始文本，仅在按键时把已解析的数组回写配置，失焦时再归一化显示。
 function CsvNumbersField({ value, onChange, placeholder }) {
   const toText = (v) => (Array.isArray(v) ? v.join(", ") : (v ?? ""));
   const [text, setText] = useState(() => toText(value));
   const focusedRef = useRef(false);
 
-  // 仅在非编辑态（失焦）时同步外部配置变化，避免编辑过程中被即时覆盖
   useEffect(() => {
     if (!focusedRef.current) setText(toText(value));
   }, [value]);
@@ -47,16 +44,12 @@ function CsvNumbersField({ value, onChange, placeholder }) {
   );
 }
 
-// 多行文本（敏感词 / IP 白名单等，每行一条）：编辑期间保留原始文本（允许末尾空行与连续回车），
-// 仅在按键时把清洗后的数组回写配置（保证保存时取到最新值），失焦时再归一化显示。
-// 原实现在每次按键即时 split + 过滤空行，末尾按回车产生的新空行被立即移除，
-// 导致"最后一行按回车没反应"、无法换行新增词条。
+// 多行文本（敏感词 / IP 白名单等，每行一条）
 function LinesField({ value, onChange, placeholder }) {
   const toText = (v) => (Array.isArray(v) ? v.join("\n") : v ?? "");
   const [text, setText] = useState(() => toText(value));
   const focusedRef = useRef(false);
 
-  // 仅在非编辑态（失焦）时同步外部配置变化，避免编辑过程中被即时覆盖
   useEffect(() => {
     if (!focusedRef.current) setText(toText(value));
   }, [value]);
@@ -91,14 +84,45 @@ function LinesField({ value, onChange, placeholder }) {
   );
 }
 
+function PasswordField({ id, value, onChange, placeholder }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        id={id}
+        type={visible ? "text" : "password"}
+        autoComplete="new-password"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="w-full px-3 py-2 pr-10 bg-dark-800 border border-dark-600 rounded-lg text-sm text-white placeholder-gray-500"
+      />
+      <button
+        type="button"
+        aria-label={visible ? "隐藏密码" : "显示密码"}
+        onClick={() => setVisible((v) => !v)}
+        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-200"
+      >
+        {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+      </button>
+    </div>
+  );
+}
+
+const OFFICIAL_ENDPOINTS = {
+  oauth_proxy_url: "https://oauth2.googleapis.com",
+  googleapis_proxy_url: "https://www.googleapis.com",
+  antigravity_api_url: "https://daily-cloudcode-pa.googleapis.com",
+};
+
 const CONFIG_GROUPS = [
   {
     title: "服务器配置",
     fields: [
-      { key: "host", label: "服务器主机地址", type: "text", note: "服务器监听的主机地址，0.0.0.0表示监听所有接口（重启生效）" },
-      { key: "port", label: "服务器端口", type: "number", note: "服务器监听的端口号（重启生效）" },
-      { key: "api_password", label: "API 访问密码", type: "text", note: "聊天API访问密码，用于 OpenAI / Gemini / Claude 端点认证" },
-      { key: "panel_password", label: "控制面板密码", type: "text", note: "控制面板访问密码（留空表示不修改；保存后将以哈希存储，不再回显）" },
+      { key: "host", label: "服务器主机地址", type: "text", note: "服务器监听的主机地址，0.0.0.0 表示监听所有接口（重启生效）" },
+      { key: "port", label: "服务器端口", type: "number", min: 1, max: 65535, step: 1, note: "服务器监听的端口号，范围 1-65535（重启生效）" },
+      { key: "api_password", label: "API 访问密码", type: "password", placeholder: "留空表示保持不变", note: "聊天 API 访问密码，用于 OpenAI / Gemini / Claude 端点认证（留空表示不修改，不回显明文）" },
+      { key: "panel_password", label: "控制面板密码", type: "password", placeholder: "留空表示保持不变", note: "控制面板访问密码（留空表示不修改；保存后将以哈希存储，不再回显）" },
     ],
   },
   {
@@ -112,30 +136,31 @@ const CONFIG_GROUPS = [
     title: "基础配置",
     fields: [
       { key: "credentials_dir", label: "凭证目录路径", type: "text", note: "存储认证文件的目录路径" },
-      { key: "proxy", label: "代理设置", type: "text", note: "支持 http/https/socks5/socks5h，可带账号密码（user:pass@host:port），留空不使用（重启生效）", placeholder: "http://user:pass@proxy:port 或 socks5h://proxy:port" },
+      { key: "proxy", label: "代理设置", type: "text", note: "支持 http/https/socks5/socks5h，可带账号密码（user:pass@host:port），留空直连", placeholder: "http://user:pass@proxy:port 或 socks5h://proxy:port" },
     ],
   },
   {
     title: "端点配置",
     fields: [
-      { key: "oauth_proxy_url", label: "OAuth Endpoint", type: "text", note: "Google OAuth2 端点，用于 token 获取和刷新" },
-      { key: "googleapis_proxy_url", label: "Google APIs Endpoint", type: "text", note: "Google APIs 端点" },
-      { key: "antigravity_api_url", label: "Antigravity API Endpoint", type: "text", note: "Antigravity API 端点" },
+      { key: "oauth_proxy_url", label: "OAuth Endpoint", type: "text", placeholder: OFFICIAL_ENDPOINTS.oauth_proxy_url, note: "Google OAuth2 端点（不要带末尾斜杠），用于 token 获取和刷新" },
+      { key: "googleapis_proxy_url", label: "Google APIs Endpoint", type: "text", placeholder: OFFICIAL_ENDPOINTS.googleapis_proxy_url, note: "Google APIs 端点（不要带末尾斜杠）" },
+      { key: "antigravity_api_url", label: "Antigravity API Endpoint", type: "text", placeholder: OFFICIAL_ENDPOINTS.antigravity_api_url, note: "官方生产端点为 https://daily-cloudcode-pa.googleapis.com；sandbox 域名已被 Google 锁定为内部专用" },
+      { key: "antigravity_test_model", label: "凭证测试默认模型", type: "text", placeholder: "gemini-2.5-flash-lite", note: "面板点击“测试”时使用的模型名；若返回 404 会自动回退 gemini-2.5-flash" },
     ],
   },
   {
     title: "自动封禁配置",
     fields: [
-      { key: "auto_ban_enabled", label: "启用自动封禁", type: "bool", note: "遇到指定错误码时自动禁用凭证" },
-      { key: "auto_ban_error_codes", label: "自动封禁错误码", type: "text", note: "JSON 数组格式，如 [403, 400]" },
+      { key: "auto_ban_enabled", label: "启用自动封禁", type: "bool", note: "遇到指定错误码时自动禁用凭证（HTML 网关错误、沙盒锁定、429/5xx、需要验证等不会自动禁用）" },
+      { key: "auto_ban_error_codes", label: "自动封禁错误码", type: "csv_numbers", placeholder: "403", note: "逗号分隔的 HTTP 状态码（100-599），默认 403" },
     ],
   },
   {
     title: "重试配置",
     fields: [
-      { key: "retry_429_enabled", label: "启用错误重试", type: "bool", note: "遇到错误时自动重试" },
-      { key: "retry_429_max_retries", label: "最大重试次数", type: "number", note: "遇到错误时的最大重试次数" },
-      { key: "retry_429_interval", label: "重试间隔（秒）", type: "number", note: "两次重试间的等待秒数，允许 0（立即重试），范围 0-3600" },
+      { key: "retry_429_enabled", label: "启用错误重试", type: "bool", note: "遇到可重试错误时自动切换凭证重试" },
+      { key: "retry_429_max_retries", label: "最大重试次数", type: "number", min: 0, max: 20, step: 1, note: "遇到错误时的最大重试次数（0-20）" },
+      { key: "retry_429_interval", label: "重试间隔（秒）", type: "number", min: 0, max: 3600, step: 0.5, note: "两次重试间的等待秒数，允许 0（立即重试），范围 0-3600" },
     ],
   },
   {
@@ -168,7 +193,7 @@ const CONFIG_GROUPS = [
   {
     title: "抗截断配置",
     fields: [
-      { key: "anti_truncation_max_attempts", label: "抗截断最大重试次数", type: "number", note: "检测到输出截断时的最大续传尝试次数（1-10）。使用'抗截断-'前缀的模型生效" },
+      { key: "anti_truncation_max_attempts", label: "抗截断最大重试次数", type: "number", min: 1, max: 10, step: 1, note: "检测到输出截断时的最大续传尝试次数（1-10）。使用'抗截断-'前缀的模型生效" },
     ],
   },
   {
@@ -229,9 +254,14 @@ export default function Config() {
   const saveConfig = async () => {
     setSaving(true);
     try {
-      const res = await api.post("/config/save", { config });
+      const payload = { ...config };
+      for (const key of Object.keys(OFFICIAL_ENDPOINTS)) {
+        if (typeof payload[key] === "string") {
+          payload[key] = payload[key].trim().replace(/\/+$/, "");
+        }
+      }
+      const res = await api.post("/config/save", { config: payload });
       setMessage({ type: "success", text: res.data.message || "配置保存成功" });
-      // 静默刷新配置（不清空刚显示的弹窗消息）
       await loadConfig({ silent: true });
     } catch (err) {
       setMessage({ type: "error", text: err.response?.data?.detail || "保存配置失败" });
@@ -244,20 +274,26 @@ export default function Config() {
     setConfig((prev) => ({ ...prev, [key]: value }));
   };
 
-  // 官方端点快捷还原（原第三方镜像端点已随安全清理移除）
-  const OFFICIAL_ENDPOINTS = {
-    oauth_proxy_url: "https://oauth2.googleapis.com",
-    googleapis_proxy_url: "https://www.googleapis.com",
-    antigravity_api_url: "https://daily-cloudcode-pa.googleapis.com",
-  };
+  const allEndpointsLocked = Object.keys(OFFICIAL_ENDPOINTS).every((k) => envLocked.includes(k));
+  const usesLockedSandbox = String(config.antigravity_api_url || "")
+    .toLowerCase()
+    .includes("daily-cloudcode-pa.sandbox.googleapis.com");
+
   const restoreOfficialUrls = () => {
+    const updatedKeys = [];
     setConfig((prev) => {
       const next = { ...prev };
       for (const [key, url] of Object.entries(OFFICIAL_ENDPOINTS)) {
-        if (!envLocked.includes(key)) next[key] = url;
+        if (!envLocked.includes(key)) {
+          next[key] = url;
+          updatedKeys.push(key);
+        }
       }
       return next;
     });
+    if (updatedKeys.length > 0) {
+      setMessage({ type: "info", text: "已填入官方生产端点，请点击“保存配置”使其生效。" });
+    }
   };
 
   const renderField = (field) => {
@@ -265,9 +301,18 @@ export default function Config() {
     const value = config[field.key] ?? "";
 
     if (isLocked) {
+      const effectiveDisplay =
+        field.type === "password"
+          ? ""
+          : Array.isArray(value)
+            ? value.join(", ")
+            : String(value);
       return (
-        <div className="text-xs text-amber-400/80 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
-          该配置已被环境变量锁定，修改环境变量后重启生效
+        <div className="text-xs text-amber-400/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 space-y-1">
+          <div>该配置已被环境变量锁定，修改环境变量后重启生效</div>
+          {effectiveDisplay && (
+            <div className="font-mono text-gray-300 break-all">当前生效值：{effectiveDisplay}</div>
+          )}
         </div>
       );
     }
@@ -277,6 +322,9 @@ export default function Config() {
         <label className="flex items-center gap-3 cursor-pointer select-none">
           <button
             type="button"
+            role="switch"
+            aria-checked={!!value}
+            aria-label={field.label}
             onClick={() => setField(field.key, !value)}
             className={`relative w-11 h-6 rounded-full transition-colors ${
               value ? "bg-purple-600" : "bg-dark-600"
@@ -293,12 +341,24 @@ export default function Config() {
       );
     }
 
+    if (field.type === "password") {
+      return (
+        <PasswordField
+          id={`cfg-${field.key}`}
+          value={value}
+          onChange={(v) => setField(field.key, v)}
+          placeholder={field.placeholder}
+        />
+      );
+    }
+
     if (field.type === "select") {
       const current = field.options.find((o) => o.value === value) || field.options[0];
       return (
         <div className="space-y-2">
           <Select
             value={current?.value ?? ""}
+            ariaLabel={field.label}
             onChange={(v) => setField(field.key, v)}
             options={field.options}
             className="w-full sm:w-64"
@@ -345,7 +405,7 @@ export default function Config() {
             </div>
           )}
           {rules.map((rule, idx) => (
-            <div key={idx} className="flex items-center gap-2">
+            <div key={idx} className="flex flex-col sm:flex-row sm:items-center gap-2">
               <input
                 type="text"
                 value={rule[0]}
@@ -353,22 +413,25 @@ export default function Config() {
                 placeholder="匹配正则，如 ^gpt-4$"
                 className="flex-1 min-w-0 px-3 py-2 bg-dark-800 border border-dark-600 rounded-lg text-sm text-white placeholder-gray-500 font-mono"
               />
-              <span className="text-gray-500 text-sm shrink-0">→</span>
-              <input
-                type="text"
-                value={rule[1]}
-                onChange={(e) => updateRule(idx, 1, e.target.value)}
-                placeholder="替换模型名，如 gemini-2.5-pro"
-                className="flex-1 min-w-0 px-3 py-2 bg-dark-800 border border-dark-600 rounded-lg text-sm text-white placeholder-gray-500 font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => removeRule(idx)}
-                className="shrink-0 p-2 text-gray-500 hover:text-red-400 transition-colors"
-                title="删除该规则"
-              >
-                <Trash2 size={16} />
-              </button>
+              <span className="hidden sm:inline text-gray-500 text-sm shrink-0">→</span>
+              <div className="flex flex-1 items-center gap-2 min-w-0">
+                <input
+                  type="text"
+                  value={rule[1]}
+                  onChange={(e) => updateRule(idx, 1, e.target.value)}
+                  placeholder="替换模型名，如 gemini-2.5-pro"
+                  className="flex-1 min-w-0 px-3 py-2 bg-dark-800 border border-dark-600 rounded-lg text-sm text-white placeholder-gray-500 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => removeRule(idx)}
+                  className="shrink-0 p-2 text-gray-500 hover:text-red-400 transition-colors"
+                  title="删除该规则"
+                  aria-label="删除该规则"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
             </div>
           ))}
           <button
@@ -395,12 +458,18 @@ export default function Config() {
 
     return (
       <input
+        id={`cfg-${field.key}`}
         type={field.type}
         value={value}
+        min={field.min}
+        max={field.max}
+        step={field.step}
         onChange={(e) =>
           setField(
             field.key,
-            field.type === "number" ? Number(e.target.value) : e.target.value
+            field.type === "number"
+              ? (e.target.value === "" ? "" : Number(e.target.value))
+              : e.target.value
           )
         }
         placeholder={field.placeholder}
@@ -411,11 +480,11 @@ export default function Config() {
 
   return (
     <div className="space-y-6">
-      {/* 操作按钮（sticky 常驻视口顶部） */}
-      <div className="sticky top-0 z-30 -mx-1 px-1 py-2 bg-dark-950/95 backdrop-blur border-b border-dark-700 rounded-lg">
-        <div className="flex items-center gap-2">
+      {/* 操作按钮 */}
+      <div className="bg-dark-900/80 border border-dark-700 rounded-lg p-2.5 flex items-center gap-2 flex-wrap">
         <button
-          onClick={loadConfig}
+          type="button"
+          onClick={() => loadConfig()}
           disabled={loading}
           className="btn btn-secondary text-sm flex items-center gap-1.5"
         >
@@ -423,6 +492,7 @@ export default function Config() {
           刷新配置
         </button>
         <button
+          type="button"
           onClick={saveConfig}
           disabled={saving || loading}
           className="btn btn-primary text-sm flex items-center gap-1.5 disabled:opacity-50"
@@ -430,13 +500,22 @@ export default function Config() {
           {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
           {saving ? "保存中..." : "保存配置"}
         </button>
-        </div>
       </div>
 
       {/* 消息弹窗 */}
       {message && (
-        <Modal type={message.type} title={message.type === "success" ? "操作成功" : "操作失败"} onClose={() => setMessage(null)}>
-          <span className="whitespace-pre-wrap break-all">{message.text}</span>
+        <Modal
+          type={message.type}
+          title={
+            message.type === "success"
+              ? "操作成功"
+              : message.type === "error"
+                ? "操作失败"
+                : "提示"
+          }
+          onClose={() => setMessage(null)}
+        >
+          <span className="whitespace-pre-wrap break-words">{message.text}</span>
         </Modal>
       )}
 
@@ -453,14 +532,26 @@ export default function Config() {
               </h3>
 
               {group.title === "端点配置" && (
-                <div className="flex flex-wrap gap-2 mb-4">
-                  <button
-                    type="button"
-                    onClick={restoreOfficialUrls}
-                    className="btn btn-secondary text-xs px-3 py-1.5"
-                  >
-                    🔄 还原官方端点
-                  </button>
+                <div className="space-y-3 mb-4">
+                  {usesLockedSandbox && (
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 text-xs text-amber-300 flex items-start gap-2">
+                      <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                      <span>
+                        检测到 <code>daily-cloudcode-pa.sandbox.googleapis.com</code>，该沙盒端点已被 Google 锁定为内部专用（Error Code 69），请还原为官方生产端点 <code>https://daily-cloudcode-pa.googleapis.com</code>。
+                      </span>
+                    </div>
+                  )}
+                  {!allEndpointsLocked && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={restoreOfficialUrls}
+                        className="btn btn-secondary text-xs px-3 py-1.5"
+                      >
+                        🔄 还原官方端点
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -469,7 +560,10 @@ export default function Config() {
                   .filter((field) => !field.showIf || field.showIf(config))
                   .map((field) => (
                     <div key={field.key}>
-                      <label className="block text-sm font-medium text-gray-300 mb-1.5">
+                      <label
+                        htmlFor={field.type === "bool" || field.type === "select" ? undefined : `cfg-${field.key}`}
+                        className="block text-sm font-medium text-gray-300 mb-1.5"
+                      >
                         {field.label}
                       </label>
                       {renderField(field)}

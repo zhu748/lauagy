@@ -10,6 +10,7 @@
 
 import logging
 import os
+import re
 import sys
 import threading
 from collections import deque
@@ -24,21 +25,38 @@ _cached_log_level: int = LOG_LEVELS["info"]
 _log_enabled: bool = True
 
 # 进程内环形日志缓冲（面板"运行日志"数据源）
-# 上限 3000 条防止长时运行内存膨胀；锁保护多线程/异步 worker 并发追加
+# 上限 3000 条防止长时运行内存膨胀；单条消息限长防止超大日志占满内存
 _LOG_BUFFER: deque = deque(maxlen=3000)
 _LOG_BUFFER_LOCK = threading.Lock()
+_LOG_SEQ = 0
+_MAX_CAPTURE_MESSAGE_LEN = 4000
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|access_token|refresh_token|code|state)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_sensitive(text: str) -> str:
+    """脱敏访问日志中的敏感查询参数（如 ?key=API_PASSWORD）。"""
+    return _SENSITIVE_QUERY_RE.sub(r"\1***", text)
 
 
 def _capture(level: str, message: str, source: str) -> None:
     """追加一条日志到环形缓冲（与控制台输出互不影响，永不抛错）"""
+    global _LOG_SEQ
     try:
-        record = {
-            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "level": level.lower(),
-            "source": source,
-            "message": str(message),
-        }
+        msg = _redact_sensitive(str(message))
+        if len(msg) > _MAX_CAPTURE_MESSAGE_LEN:
+            msg = msg[:_MAX_CAPTURE_MESSAGE_LEN] + f"... [truncated, {len(msg)} chars]"
         with _LOG_BUFFER_LOCK:
+            _LOG_SEQ += 1
+            record = {
+                "id": _LOG_SEQ,
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "level": level.lower(),
+                "source": source,
+                "message": msg,
+            }
             _LOG_BUFFER.append(record)
     except Exception:
         # 日志捕获失败不能影响主流程
@@ -57,12 +75,13 @@ _refresh_config()
 
 
 def _log(level: str, message: str):
-    level_val = LOG_LEVELS.get(level.lower())
+    level_lower = level.lower()
+    level_val = LOG_LEVELS.get(level_lower)
     if level_val is None:
         return
 
     # 始终写入环形缓冲（不受控制台开关/级别影响，面板"运行日志"需要完整记录）
-    _capture(level, message, "app")
+    _capture(level_lower, message, "app")
 
     # 最快短路：日志整体已禁用时直接返回，零开销
     if not _log_enabled:
@@ -72,9 +91,9 @@ def _log(level: str, message: str):
         return
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    entry = f"[{timestamp}] [{level.upper()}] {message}"
+    entry = f"[{timestamp}] [{level_lower.upper()}] {_redact_sensitive(str(message))}"
 
-    if level in ("error", "critical"):
+    if level_lower in ("error", "critical"):
         print(entry, file=sys.stderr)
     else:
         print(entry)
@@ -119,7 +138,7 @@ def is_enabled(level: str = "info") -> bool:
     """
     if not _log_enabled:
         return False
-    return LOG_LEVELS.get(level, LOG_LEVELS["info"]) >= _cached_log_level
+    return LOG_LEVELS.get(level.lower(), LOG_LEVELS["info"]) >= _cached_log_level
 
 
 def get_buffered_logs(limit: int = 500, min_level: str = "debug") -> list[dict]:
@@ -175,19 +194,21 @@ class _LoggingCaptureHandler(logging.Handler):
             pass
 
 
+_CAPTURE_HANDLER = _LoggingCaptureHandler(level=logging.INFO)
+
+
 def install_logging_capture() -> None:
     """把标准 logging（uvicorn 访问/错误日志、第三方库）桥接到环形缓冲。
 
     必须在 uvicorn 完成 logging dictConfig 之后调用（放 lifespan 启动
     阶段），否则挂载的 handler 会被 uvicorn 的 logging 配置覆盖。
     """
-    handler = _LoggingCaptureHandler(level=logging.INFO)
     # uvicorn 与 uvicorn.access 均 propagate=False，需分别挂载；
     # uvicorn.error 传播到 "uvicorn"，无需单独挂载
     for name in ("", "uvicorn", "uvicorn.access"):
         logger_obj = logging.getLogger(name)
-        if handler not in logger_obj.handlers:
-            logger_obj.addHandler(handler)
+        if _CAPTURE_HANDLER not in logger_obj.handlers:
+            logger_obj.addHandler(_CAPTURE_HANDLER)
 
 
 # 导出的公共接口

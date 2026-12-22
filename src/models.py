@@ -4,7 +4,7 @@
 - 面板 API：登录、认证、凭证操作、配置保存模型
 """
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -83,17 +83,26 @@ class OpenAIChatMessage(BaseModel):
 
 
 class OpenAIChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str
     messages: List[OpenAIChatMessage]
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    top_k: Optional[int] = None
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     stream: bool = False
+    stream_options: Optional[Dict[str, Any]] = None
     tools: Optional[List[OpenAITool]] = None
     tool_choice: Optional[Any] = None
-    stop: Optional[List[str]] = None
+    stop: Optional[Union[str, List[str]]] = None
     frequency_penalty: Optional[float] = None
     presence_penalty: Optional[float] = None
+    response_format: Optional[Dict[str, Any]] = None
+    n: Optional[int] = None
+    seed: Optional[int] = None
+    size: Optional[str] = None
     user: Optional[str] = None
 
 
@@ -123,6 +132,8 @@ class GeminiSystemInstruction(BaseModel):
 
 
 class GeminiImageConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     aspectRatio: Optional[str] = None
     imageSize: Optional[str] = None
 
@@ -179,7 +190,7 @@ class ClaudeContentBlock(BaseModel):
     name: Optional[str] = None
     input: Optional[Dict[str, Any]] = None
     source: Optional[Dict[str, Any]] = None
-    thinking: Optional[Dict[str, Any]] = None
+    thinking: Optional[Union[str, Dict[str, Any]]] = None
     signature: Optional[str] = None
 
 
@@ -204,7 +215,7 @@ class ClaudeRequest(BaseModel):
     model: str
     messages: List[ClaudeMessage]
     system: Optional[Any] = None
-    max_tokens: int = 8192
+    max_tokens: Optional[int] = 8192
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     top_k: Optional[int] = None

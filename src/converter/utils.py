@@ -26,7 +26,7 @@ async def merge_system_messages(request_body: Dict[str, Any]) -> Dict[str, Any]:
             # system 可以是包含多个块的列表
             for item in system_content:
                 if isinstance(item, dict):
-                    if item.get("type") == "text" and item.get("text", "").strip():
+                    if item.get("type") == "text" and isinstance(item.get("text"), str) and item["text"].strip():
                         system_parts.append({"text": item["text"]})
                 elif isinstance(item, str) and item.strip():
                     system_parts.append({"text": item})
@@ -68,7 +68,7 @@ async def merge_system_messages(request_body: Dict[str, Any]) -> Dict[str, Any]:
                 # 处理列表格式的 content
                 for item in content:
                     if isinstance(item, dict):
-                        if item.get("type") == "text" and item.get("text", "").strip():
+                        if item.get("type") == "text" and isinstance(item.get("text"), str) and item["text"].strip():
                             system_parts.append({"text": item["text"]})
                     elif isinstance(item, str) and item.strip():
                         system_parts.append({"text": item})

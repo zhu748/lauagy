@@ -44,6 +44,7 @@ from src.token_estimator import estimate_input_tokens
 
 # 本地模块 - API 层
 from src.api.antigravity import non_stream_request, stream_request
+from src.upstream_errors import format_client_error_payload
 
 # 本地模块 - 转换器
 from src.converter.anthropic2gemini import (
@@ -85,7 +86,30 @@ async def messages(
 
     # 健康检查
     if is_health_check_request(normalized_dict, format="anthropic"):
-        response = create_health_check_response(format="anthropic")
+        response = create_health_check_response(format="anthropic", model=claude_request.model)
+        if claude_request.stream:
+            async def _hc_stream():
+                msg_start = {
+                    "type": "message_start",
+                    "message": {
+                        "id": response["id"],
+                        "type": "message",
+                        "role": "assistant",
+                        "model": response["model"],
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                }
+                blk_start = {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+                blk_delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": response["content"][0]["text"]}}
+                blk_stop = {"type": "content_block_stop", "index": 0}
+                msg_delta = {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 0}}
+                msg_stop = {"type": "message_stop"}
+                for evt in (msg_start, blk_start, blk_delta, blk_stop, msg_delta, msg_stop):
+                    yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
+            return StreamingResponse(_hc_stream(), media_type="text/event-stream")
         return JSONResponse(content=response)
 
     # 处理模型名称和功能检测
@@ -103,7 +127,10 @@ async def messages(
     normalized_dict["model"] = real_model
 
     # 转换为 Gemini 格式 (使用 converter)
-    gemini_dict = await anthropic_to_gemini_request(normalized_dict)
+    try:
+        gemini_dict = await anthropic_to_gemini_request(normalized_dict)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # anthropic_to_gemini_request 不包含 model 字段，需要手动添加
     gemini_dict["model"] = real_model
@@ -134,17 +161,30 @@ async def messages(
 
         # 提取响应体
         if hasattr(response, "body"):
-            response_body = response.body.decode() if isinstance(response.body, bytes) else response.body
+            response_body = response.body.decode("utf-8", errors="replace") if isinstance(response.body, bytes) else response.body
         elif hasattr(response, "content"):
-            response_body = response.content.decode() if isinstance(response.content, bytes) else response.content
+            response_body = response.content.decode("utf-8", errors="replace") if isinstance(response.content, bytes) else response.content
         else:
             response_body = str(response)
 
         try:
             gemini_response = json.loads(response_body)
         except Exception as e:
-            log.error(f"Failed to parse Gemini response: {e}")
-            raise HTTPException(status_code=500, detail="Response parsing failed")
+            log.error(f"Failed to parse Gemini response (status={status_code}): {e}")
+            err_status = status_code if status_code >= 400 else 502
+            payload = format_client_error_payload(
+                err_status, response_body, dict(getattr(response, "headers", {}) or {})
+            )
+            return JSONResponse(
+                content={
+                    "type": "error",
+                    "error": {
+                        "type": payload["error"].get("type", "api_error"),
+                        "message": payload["error"].get("message", "Response parsing failed"),
+                    },
+                },
+                status_code=err_status,
+            )
 
         # 转换为 Anthropic 格式
         anthropic_response = gemini_to_anthropic_response(

@@ -11,7 +11,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
 import api from "../api";
@@ -34,32 +34,47 @@ export default function Logs() {
   const [clearing, setClearing] = useState(false);
   const [message, setMessage] = useState(null);
   const [expanded, setExpanded] = useState(() => new Set());
+  const abortRef = useRef(null);
 
   const fetchLogs = useCallback(async (silent = false) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
     if (!silent) setLoading(true);
     try {
-      const res = await api.get("/logs/recent", { params: { limit: 1000, level: levelFilter } });
+      const res = await api.get("/logs/recent", {
+        params: { limit: 3000, level: levelFilter },
+        signal: controller.signal,
+      });
       setItems(res.data.items || []);
       setMaxSize(res.data.max_size || 3000);
     } catch (err) {
+      if (err.code === "ERR_CANCELED" || err.name === "CanceledError") return;
       if (!silent) setMessage({ type: "error", text: err.response?.data?.detail || "加载运行日志失败" });
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       if (!silent) setLoading(false);
     }
   }, [levelFilter]);
 
   useEffect(() => {
     fetchLogs();
+    return () => abortRef.current?.abort();
   }, [fetchLogs]);
 
-  // 自动刷新（10 秒静默轮询，不打扰浏览位置）
+  // 自动刷新（10 秒静默轮询，标签页不可见时暂停）
   useEffect(() => {
     if (!autoRefresh) return undefined;
-    const timer = setInterval(() => fetchLogs(true), 10000);
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchLogs(true);
+    }, 10000);
     return () => clearInterval(timer);
   }, [autoRefresh, fetchLogs]);
 
-  // 关键字搜索在前端本地过滤（缓冲最多 3000 条，无性能压力）
   const visibleItems = search.trim()
     ? items.filter((item) =>
         `${item.message} ${item.source}`.toLowerCase().includes(search.trim().toLowerCase())
@@ -72,6 +87,7 @@ export default function Logs() {
     try {
       const res = await api.post("/logs/clear");
       setMessage({ type: "success", text: res.data.message || "已清空运行日志" });
+      setExpanded(new Set());
       fetchLogs(true);
     } catch (err) {
       setMessage({ type: "error", text: err.response?.data?.detail || "清空失败" });
@@ -94,7 +110,18 @@ export default function Logs() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch (err) {
-      setMessage({ type: "error", text: err.response?.data?.detail || "下载失败" });
+      let detail = "下载失败";
+      if (err.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          detail = JSON.parse(text)?.detail || text || detail;
+        } catch {
+          // ignore blob parse errors
+        }
+      } else if (err.response?.data?.detail) {
+        detail = err.response.data.detail;
+      }
+      setMessage({ type: "error", text: detail });
     }
   };
 
@@ -140,26 +167,26 @@ export default function Logs() {
           </div>
           <div className="min-w-0">
             <div className="text-sm font-medium">{autoRefresh ? "自动刷新中" : "自动刷新已暂停"}</div>
-            <div className="text-xs text-gray-500">每 10 秒静默拉取</div>
+            <div className="text-xs text-gray-500">每 10 秒静默拉取（隐藏页自动暂停）</div>
           </div>
         </div>
       </div>
 
       {/* 操作栏 */}
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={() => fetchLogs()} disabled={loading} className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
+        <button type="button" onClick={() => fetchLogs()} disabled={loading} className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
           <RefreshCw size={15} className={loading ? "animate-spin" : ""} />
           刷新
         </button>
-        <button onClick={() => setAutoRefresh((v) => !v)} className={`btn text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5 ${autoRefresh ? "btn-secondary" : "btn-danger"}`}>
+        <button type="button" onClick={() => setAutoRefresh((v) => !v)} className={`btn text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5 ${autoRefresh ? "btn-secondary" : "btn-danger"}`}>
           {autoRefresh ? <Pause size={15} /> : <Play size={15} />}
           {autoRefresh ? "暂停刷新" : "开启刷新"}
         </button>
-        <button onClick={downloadLogs} className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
+        <button type="button" onClick={downloadLogs} className="btn btn-secondary text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
           <Download size={15} />
           下载日志
         </button>
-        <button onClick={clearLogs} disabled={clearing} className="btn btn-danger text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
+        <button type="button" onClick={clearLogs} disabled={clearing} className="btn btn-danger text-xs sm:text-sm px-3 py-1.5 sm:px-4 sm:py-2 flex items-center gap-1.5">
           {clearing ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={15} />}
           清空
         </button>
@@ -168,7 +195,7 @@ export default function Logs() {
       {/* 消息弹窗 */}
       {message && (
         <Modal type={message.type} title={message.type === "success" ? "操作成功" : "操作失败"} onClose={() => setMessage(null)}>
-          <span className="whitespace-pre-wrap break-all">{message.text}</span>
+          <span className="whitespace-pre-wrap break-words">{message.text}</span>
         </Modal>
       )}
 
@@ -176,6 +203,7 @@ export default function Logs() {
       <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 sm:gap-3 text-sm">
         <Select
           value={levelFilter}
+          ariaLabel="筛选日志级别"
           onChange={(v) => setLevelFilter(v)}
           className="w-full sm:w-40"
           options={[
@@ -207,13 +235,16 @@ export default function Logs() {
           {visibleItems.map((item, index) => {
             const meta = LEVEL_META[item.level] || LEVEL_META.info;
             const LevelIcon = meta.icon;
-            const key = `${item.ts}-${index}`;
+            const key = item.id != null ? String(item.id) : `${item.ts}-${index}`;
             const isOpen = expanded.has(key);
+            const lineCount = item.message.split("\n").length;
             return (
-              <div
+              <button
                 key={key}
+                type="button"
+                aria-expanded={isOpen}
                 onClick={() => toggleExpand(key)}
-                className={`card p-3 sm:p-4 cursor-pointer hover:border-purple-500/40 transition-colors ${isOpen ? "" : "overflow-hidden"}`}
+                className={`card p-3 sm:p-4 w-full text-left cursor-pointer hover:border-purple-500/40 transition-colors ${isOpen ? "" : "overflow-hidden"}`}
               >
                 <div className="flex items-center gap-2 flex-wrap text-xs">
                   <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold ${meta.cls}`}>
@@ -230,10 +261,10 @@ export default function Logs() {
                 >
                   {item.message}
                 </pre>
-                {!isOpen && item.message.split("\n").length > 2 && (
-                  <div className="mt-1 text-[11px] text-gray-600">…点击展开全部 {item.message.split("\n").length} 行</div>
+                {!isOpen && lineCount > 2 && (
+                  <div className="mt-1 text-[11px] text-gray-600">…点击展开全部 {lineCount} 行</div>
                 )}
-              </div>
+              </button>
             );
           })}
         </div>

@@ -3,8 +3,6 @@ import {
   Ban,
   BarChart3,
   CheckCircle,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Download,
   Loader2,
@@ -14,10 +12,11 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
 import api from "../api";
+import { formatErrorDisplay } from "../utils/errorFormat";
 
 export default function Credentials() {
   const [items, setItems] = useState([]);
@@ -34,15 +33,34 @@ export default function Credentials() {
   const [message, setMessage] = useState(null);
   const [errorModal, setErrorModal] = useState(null);
   const [busyFiles, setBusyFiles] = useState(new Set());
-  const [now, setNow] = useState(Date.now() / 1000);
-  // 额度预览相关状态
-  const [quotaModal, setQuotaModal] = useState(null); // { email } 额度弹窗
-  const [quotaCache, setQuotaCache] = useState({}); // 缓存额度数据 { email: { claude, gemini } | { error } }
+  const [quotaBusy, setQuotaBusy] = useState(new Set());
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  const [quotaModal, setQuotaModal] = useState(null);
+  const [quotaCache, setQuotaCache] = useState({});
 
+  const hasActiveCooldown = useMemo(
+    () =>
+      items.some((cred) =>
+        Object.values(cred.model_cooldowns || {}).some((until) => until > now)
+      ),
+    [items, now]
+  );
+
+  // 仅在当前页存在冷却中凭证时每秒刷新倒计时
   useEffect(() => {
+    if (!hasActiveCooldown) return undefined;
     const t = setInterval(() => setNow(Date.now() / 1000), 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [hasActiveCooldown]);
+
+  useEffect(() => {
+    if (!errorModal) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") setErrorModal(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [errorModal]);
 
   const fetchCreds = useCallback(async () => {
     setLoading(true);
@@ -61,6 +79,7 @@ export default function Credentials() {
       setItems(res.data.items);
       setTotal(res.data.total);
       setStats(res.data.stats || { total: 0, normal: 0, disabled: 0 });
+      setNow(Date.now() / 1000);
       setSelected(new Set());
     } catch (err) {
       showMessage("error", err.response?.data?.detail || "加载凭证失败");
@@ -73,8 +92,21 @@ export default function Credentials() {
     fetchCreds();
   }, [fetchCreds]);
 
-  const showMessage = useCallback((type, text, title) => {
-    setMessage({ type, text, title: title || (type === "success" ? "操作成功" : type === "error" ? "操作失败" : "提示") });
+  const showMessage = useCallback((type, text, title, rawDetail = "") => {
+    setMessage({
+      type,
+      text,
+      rawDetail,
+      title:
+        title ||
+        (type === "success"
+          ? "操作成功"
+          : type === "error"
+            ? "操作失败"
+            : type === "warning"
+              ? "警告"
+              : "提示"),
+    });
   }, []);
 
   const setBusy = (email, busy) => {
@@ -86,7 +118,19 @@ export default function Credentials() {
     });
   };
 
+  const setQuotaLoading = (email, busy) => {
+    setQuotaBusy((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(email);
+      else next.delete(email);
+      return next;
+    });
+  };
+
   const doAction = async (email, action) => {
+    if (action === "delete" && !window.confirm(`确定要删除凭证 ${email} 吗？此操作不可恢复。`)) {
+      return;
+    }
     setBusy(email, true);
     try {
       const res = await api.post("/creds/action", { email, action });
@@ -101,6 +145,12 @@ export default function Credentials() {
 
   const doBatchAction = async (action) => {
     if (selected.size === 0) return;
+    if (
+      action === "delete" &&
+      !window.confirm(`确定要批量删除选中的 ${selected.size} 个凭证吗？此操作不可恢复。`)
+    ) {
+      return;
+    }
     setBusy("__batch__", true);
     try {
       const res = await api.post("/creds/batch-action", {
@@ -131,10 +181,13 @@ export default function Credentials() {
       }
       fetchCreds();
     } catch (err) {
+      const raw = err.response?.data?.detail || err.response?.data?.error || err.response?.data?.message || "检验失败";
+      const formatted = formatErrorDisplay(raw);
       showMessage(
         "error",
-        err.response?.data?.detail || err.response?.data?.error || err.response?.data?.message || "检验失败",
-        `检验失败: ${email}`
+        formatted.summary,
+        `检验失败: ${email}`,
+        formatted.isHtml ? formatted.raw : ""
       );
     } finally {
       setBusy(email, false);
@@ -145,22 +198,31 @@ export default function Credentials() {
     setBusy(email, true);
     try {
       const res = await api.post(`/creds/test/${encodeURIComponent(email)}`);
-      // 200 = 可用；429 = 限流但有效
-      showMessage(
-        "success",
-        res.data.message || (res.status === 429 ? "凭证被限流（429）但有效" : "凭证测试通过"),
-        `测试成功: ${email}`
-      );
+      if (res.data?.rate_limited) {
+        showMessage(
+          "warning",
+          res.data.message || "凭证被限流（HTTP 429），但认证有效",
+          `限流提示: ${email}`
+        );
+      } else {
+        const modelInfo = res.data?.model ? `（模型: ${res.data.model}）` : "";
+        showMessage(
+          "success",
+          `${res.data?.message || "凭证测试通过"}${modelInfo}`,
+          `测试成功: ${email}`
+        );
+      }
       fetchCreds();
     } catch (err) {
       const data = err.response?.data || {};
       const status = err.response?.status;
-      // 透明透传上游错误：优先后端返回的 error 原文
       const upstreamError = data.error || data.detail || data.message || "测试失败";
+      const formatted = formatErrorDisplay(upstreamError);
       showMessage(
-        status === 429 ? "info" : "error",
-        `HTTP ${status}\n${upstreamError}`,
-        `测试失败: ${email}`
+        status === 429 ? "warning" : "error",
+        `HTTP ${status ?? "?"}\n${formatted.summary}`,
+        `测试失败: ${email}`,
+        formatted.isHtml ? formatted.raw : ""
       );
       fetchCreds();
     } finally {
@@ -168,29 +230,30 @@ export default function Credentials() {
     }
   };
 
-  // 额度弹窗：打开并强制刷新（不使用旧缓存）
   const openQuotaModal = async (email) => {
     setQuotaModal({ email });
-    setBusy(email, true);
+    setQuotaLoading(email, true);
     try {
       const res = await api.get(`/creds/quota/${encodeURIComponent(email)}`);
       if (res.data.success) {
         const aggregated = aggregateQuota(res.data.quotaGroups || []);
         setQuotaCache((prev) => ({ ...prev, [email]: aggregated }));
       } else {
-        setQuotaCache((prev) => ({ ...prev, [email]: { error: res.data.error || "获取额度失败" } }));
+        const formatted = formatErrorDisplay(res.data.error || "获取额度失败");
+        setQuotaCache((prev) => ({ ...prev, [email]: { error: formatted.summary } }));
       }
     } catch (err) {
+      const raw = err.response?.data?.detail || err.response?.data?.error || "获取额度失败";
+      const formatted = formatErrorDisplay(raw);
       setQuotaCache((prev) => ({
         ...prev,
-        [email]: { error: err.response?.data?.detail || err.response?.data?.error || "获取额度失败" },
+        [email]: { error: formatted.summary },
       }));
     } finally {
-      setBusy(email, false);
+      setQuotaLoading(email, false);
     }
   };
 
-  // 聚合额度分组 -> Claude / Gemini 各自的剩余百分比（多组取平均，组内取 weekly/5h 较小值）
   const aggregateQuota = (groups) => {
     const result = {
       claude: { remaining: 0, count: 0, resetTime: "" },
@@ -202,7 +265,6 @@ export default function Credentials() {
       const target = name.includes("claude") ? result.claude : result.gemini;
       target.count += 1;
 
-      // 每组取 weekly / 5h 中较小的 remainingFraction（短板效应）
       let minPct = null;
       let minResetTime = "";
       (group.buckets || []).forEach((bucket) => {
@@ -225,7 +287,6 @@ export default function Credentials() {
       }
     });
 
-    // 多组时取平均值
     if (result.claude.count > 1)
       result.claude.remaining = Math.round(result.claude.remaining / result.claude.count);
     if (result.gemini.count > 1)
@@ -234,7 +295,6 @@ export default function Credentials() {
     return result;
   };
 
-  // 额度进度条颜色
   const getQuotaColor = (remaining) => {
     if (remaining >= 80) return { bar: "bg-green-500", text: "text-green-400" };
     if (remaining >= 40) return { bar: "bg-yellow-500", text: "text-yellow-400" };
@@ -242,20 +302,38 @@ export default function Credentials() {
     return { bar: "bg-red-500", text: "text-red-400" };
   };
 
+  const parseBlobError = async (err, fallback) => {
+    if (err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text();
+        return JSON.parse(text)?.detail || text || fallback;
+      } catch {
+        return fallback;
+      }
+    }
+    return err.response?.data?.detail || fallback;
+  };
+
+  const triggerDownload = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   const exportCredential = async (email) => {
     try {
       const res = await api.get(`/creds/export/${encodeURIComponent(email)}`, {
         responseType: "blob",
       });
-      const url = URL.createObjectURL(res.data);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${email}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerDownload(res.data, `${email}.json`);
       showMessage("success", `已导出 ${email}.json`);
     } catch (err) {
-      showMessage("error", err.response?.data?.detail || "导出失败");
+      showMessage("error", await parseBlobError(err, "导出失败"));
     }
   };
 
@@ -265,14 +343,9 @@ export default function Credentials() {
       const res = await api.get("/creds/download-all", {
         responseType: "blob",
       });
-      const url = URL.createObjectURL(res.data);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "antigravity_credentials.zip";
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerDownload(res.data, "antigravity_credentials.zip");
     } catch (err) {
-      showMessage("error", err.response?.data?.detail || "下载失败");
+      showMessage("error", await parseBlobError(err, "下载失败"));
     } finally {
       setBusy("__batch__", false);
     }
@@ -326,7 +399,9 @@ export default function Credentials() {
       ? "bg-red-500/10 text-red-400 border-red-500/30"
       : tier === "pro"
       ? "bg-amber-500/10 text-amber-400 border-amber-500/30"
-      : "bg-blue-500/10 text-blue-400 border-blue-500/30";
+      : tier === "free"
+      ? "bg-blue-500/10 text-blue-400 border-blue-500/30"
+      : "bg-gray-500/10 text-gray-400 border-gray-500/30";
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -334,10 +409,23 @@ export default function Credentials() {
       {message && (
         <Modal
           type={message.type}
+          size={message.rawDetail ? "lg" : "md"}
           title={message.title}
           onClose={() => setMessage(null)}
         >
-          <span className="whitespace-pre-wrap">{message.text}</span>
+          <div className="space-y-3">
+            <div className="whitespace-pre-wrap break-words">{message.text}</div>
+            {message.rawDetail && (
+              <details className="text-xs">
+                <summary className="cursor-pointer text-gray-400 hover:text-gray-200">
+                  查看原始 HTML 响应
+                </summary>
+                <pre className="mt-2 bg-dark-800 border border-dark-600 rounded-lg p-3 overflow-auto max-h-56 text-gray-300 whitespace-pre-wrap break-all">
+                  {message.rawDetail}
+                </pre>
+              </details>
+            )}
+          </div>
         </Modal>
       )}
 
@@ -525,7 +613,7 @@ export default function Credentials() {
                       <span
                         className={`text-xs px-2 py-0.5 rounded-full border ${tierStyle(cred.tier)}`}
                       >
-                        {cred.tier || "pro"}
+                        {cred.tier || "未知"}
                       </span>
                       {cred.disabled ? (
                         <span className="text-red-400 text-xs flex items-center gap-1">
@@ -676,13 +764,13 @@ export default function Credentials() {
           title={`额度信息 - ${quotaModal.email}`}
           onClose={() => setQuotaModal(null)}
         >
-          {busyFiles.has(quotaModal.email) ? (
+          {quotaBusy.has(quotaModal.email) ? (
             <div className="flex items-center justify-center py-6 text-gray-500">
               <RefreshCw size={16} className="animate-spin mr-2" />
               加载额度中...
             </div>
           ) : quotaCache[quotaModal.email]?.error ? (
-            <div className="text-center py-4 text-red-400">{quotaCache[quotaModal.email].error}</div>
+            <div className="text-center py-4 text-red-400 break-words">{quotaCache[quotaModal.email].error}</div>
           ) : quotaCache[quotaModal.email] ? (
             <div className="space-y-3">
               {quotaCache[quotaModal.email].claude?.count > 0 && (
@@ -730,11 +818,12 @@ export default function Credentials() {
                 </div>
               )}
               <button
+                type="button"
                 onClick={() => openQuotaModal(quotaModal.email)}
-                disabled={busyFiles.has(quotaModal.email)}
+                disabled={quotaBusy.has(quotaModal.email)}
                 className="w-full text-xs text-gray-400 hover:text-white py-2 rounded-lg bg-dark-700 hover:bg-dark-600 flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                <RefreshCw size={12} className={busyFiles.has(quotaModal.email) ? "animate-spin" : ""} />
+                <RefreshCw size={12} className={quotaBusy.has(quotaModal.email) ? "animate-spin" : ""} />
                 刷新额度
               </button>
             </div>
@@ -751,6 +840,9 @@ export default function Credentials() {
           onClick={() => setErrorModal(null)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`错误详情 - ${errorModal.email}`}
             className="bg-dark-900 border border-dark-600 rounded-xl max-w-2xl w-full max-h-[80vh] overflow-hidden flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
@@ -760,6 +852,8 @@ export default function Credentials() {
                 错误详情 - {errorModal.email}
               </h3>
               <button
+                type="button"
+                aria-label="关闭错误详情"
                 onClick={() => setErrorModal(null)}
                 className="text-gray-400 hover:text-white flex-shrink-0"
               >
@@ -774,13 +868,36 @@ export default function Credentials() {
                 </div>
               </div>
               <div>
-                <div className="text-sm text-gray-400 mb-1">错误信息</div>
-                <pre className="bg-dark-800 border border-dark-600 rounded-lg p-3 sm:p-4 text-xs text-gray-300 overflow-auto max-h-56 whitespace-pre-wrap">
-                  {JSON.stringify(errorModal.error_messages, null, 2)}
-                </pre>
+                <div className="text-sm text-gray-400 mb-2">错误信息</div>
+                {errorModal.error_messages && typeof errorModal.error_messages === "object" && Object.keys(errorModal.error_messages).length > 0 ? (
+                  <div className="space-y-2">
+                    {Object.entries(errorModal.error_messages).map(([key, val]) => {
+                      const formatted = formatErrorDisplay(val);
+                      return (
+                        <div key={key} className="bg-dark-800 border border-dark-600 rounded-lg p-3 text-xs space-y-1.5">
+                          <div className="text-gray-400 font-mono">{key}</div>
+                          <div className="text-red-300 whitespace-pre-wrap break-words">{formatted.summary}</div>
+                          {formatted.isHtml && (
+                            <details>
+                              <summary className="cursor-pointer text-gray-400 hover:text-gray-200">查看原始 HTML 响应</summary>
+                              <pre className="mt-1.5 bg-dark-900 border border-dark-700 rounded p-2 overflow-auto max-h-48 text-gray-300 whitespace-pre-wrap break-all">
+                                {formatted.raw}
+                              </pre>
+                            </details>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <pre className="bg-dark-800 border border-dark-600 rounded-lg p-3 sm:p-4 text-xs text-gray-300 overflow-auto max-h-56 whitespace-pre-wrap">
+                    {JSON.stringify(errorModal.error_messages ?? {}, null, 2)}
+                  </pre>
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
+                  type="button"
                   onClick={() => {
                     verifyProject(errorModal.email);
                     setErrorModal(null);
@@ -790,6 +907,7 @@ export default function Credentials() {
                   检验修复（重新获取Project ID）
                 </button>
                 <button
+                  type="button"
                   onClick={() => {
                     testCredential(errorModal.email);
                     setErrorModal(null);

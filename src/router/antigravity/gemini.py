@@ -222,12 +222,23 @@ async def stream_generate_content(
 
         # 迭代 process_stream() 生成器，并展开 response 包装
         async for chunk in processor.process_stream():
-            if isinstance(chunk, (str, bytes)):
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+            if isinstance(chunk, Response):
+                try:
+                    error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
+                    error_json = json.loads(error_content.decode('utf-8'))
+                except Exception:
+                    error_json = {"error": {"code": chunk.status_code, "message": "upstream error", "status": "ERROR"}}
+                log.error(f"[ANTIGRAVITY-ANTI-TRUNCATION] 返回错误给客户端: status={chunk.status_code}, error={str(error_json)[:200]}")
+                yield f"data: {json.dumps(error_json, ensure_ascii=False)}\n\n".encode('utf-8')
+                yield b"data: [DONE]\n\n"
+                return
 
-                # 解析并展开 response 包装
-                if chunk_str.startswith("data: "):
-                    json_str = chunk_str[6:].strip()
+            if isinstance(chunk, (str, bytes)):
+                chunk_str = chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk
+
+                # 解析并展开 response 包装（兼容 "data:" 后无空格）
+                if chunk_str.startswith("data:"):
+                    json_str = chunk_str[5:].strip()
 
                     # 跳过 [DONE] 标记（补回 SSE 换行分隔符）
                     if json_str == "[DONE]":
@@ -235,28 +246,19 @@ async def stream_generate_content(
                         continue
 
                     try:
-                        # 解析JSON
                         data = json.loads(json_str)
 
                         # 展开 response 包装
-                        if "response" in data and "candidates" not in data:
-                            log.debug(f"[ANTIGRAVITY-ANTI-TRUNCATION] 展开response包装")
+                        if isinstance(data, dict) and "response" in data and "candidates" not in data:
+                            log.debug("[ANTIGRAVITY-ANTI-TRUNCATION] 展开response包装")
                             unwrapped_data = data["response"]
-                            # 重新构建SSE格式
                             yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
                         else:
-                            # 已是展开的格式：补回 SSE 换行（aiter_lines 已剥离行尾换行，
-                            # 原样透传会与下一个事件粘连）
                             yield f"data: {json_str}\n\n".encode('utf-8')
                     except json.JSONDecodeError:
-                        # JSON解析失败，直接返回原始chunk（补回换行）
                         yield f"data: {json_str}\n\n".encode('utf-8')
                 else:
-                    # 不是SSE格式（含空行分隔符）：补回换行符还原 SSE 流
                     yield (chunk_str + "\n").encode('utf-8')
-            else:
-                # 其他类型，直接返回
-                yield chunk
 
     # ========== 普通流式生成器 ==========
     async def normal_stream_generator():
@@ -269,7 +271,7 @@ async def stream_generate_content(
         }
 
         # 所有流式请求都使用非 native 模式（SSE格式）并展开 response 包装
-        log.debug(f"[ANTIGRAVITY] 使用非native模式，将展开response包装")
+        log.debug("[ANTIGRAVITY] 使用非native模式，将展开response包装")
         stream_gen = stream_request(body=api_request, native=False, log_ctx=log_ctx)
         try:
             first_chunk = await read_first_async_item(stream_gen)
@@ -282,9 +284,7 @@ async def stream_generate_content(
 
         # 展开 response 包装
         async for chunk in prepend_async_item(first_chunk, stream_gen):
-            # 检查是否是Response对象（错误情况）
             if isinstance(chunk, Response):
-                # 将Response转换为SSE格式的错误消息
                 try:
                     error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
                     error_json = json.loads(error_content.decode('utf-8'))
@@ -295,38 +295,29 @@ async def stream_generate_content(
                 yield b"data: [DONE]\n\n"
                 return
 
-            # 处理SSE格式的chunk
             if isinstance(chunk, (str, bytes)):
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+                chunk_str = chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk
 
-                # 解析并展开 response 包装
-                if chunk_str.startswith("data: "):
-                    json_str = chunk_str[6:].strip()
+                # 解析并展开 response 包装（兼容 "data:" 后无空格）
+                if chunk_str.startswith("data:"):
+                    json_str = chunk_str[5:].strip()
 
-                    # 跳过 [DONE] 标记（补回 SSE 换行分隔符）
                     if json_str == "[DONE]":
                         yield b"data: [DONE]\n\n"
                         continue
 
                     try:
-                        # 解析JSON
                         data = json.loads(json_str)
 
-                        # 展开 response 包装
-                        if "response" in data and "candidates" not in data:
-                            log.debug(f"[ANTIGRAVITY] 展开response包装")
+                        if isinstance(data, dict) and "response" in data and "candidates" not in data:
+                            log.debug("[ANTIGRAVITY] 展开response包装")
                             unwrapped_data = data["response"]
-                            # 重新构建SSE格式
                             yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
                         else:
-                            # 已是展开的格式：补回 SSE 换行（aiter_lines 已剥离行尾换行，
-                            # 原样透传会与下一个事件粘连导致客户端解析失败）
                             yield f"data: {json_str}\n\n".encode('utf-8')
                     except json.JSONDecodeError:
-                        # JSON解析失败，直接返回原始chunk（补回换行）
                         yield f"data: {json_str}\n\n".encode('utf-8')
                 else:
-                    # 不是SSE格式（含空行分隔符）：补回换行符还原 SSE 流
                     yield (chunk_str + "\n").encode('utf-8')
 
     # ========== 根据模式选择生成器 ==========
@@ -347,36 +338,35 @@ async def count_tokens(
 
     使用简单的启发式方法：大约4字符=1token
     """
-
     try:
         request_data = await request.json()
     except Exception as e:
         log.error(f"Failed to parse JSON request: {e}")
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {str(e)}")
 
-    # 简单的token计数模拟 - 基于文本长度估算
-    total_tokens = 0
+    if not isinstance(request_data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
-    # 如果有contents字段
-    if "contents" in request_data:
-        for content in request_data["contents"]:
-            if "parts" in content:
-                for part in content["parts"]:
-                    if "text" in part:
-                        # 简单估算：大约4字符=1token
-                        text_length = len(part["text"])
+    total_tokens = 0
+    contents = None
+    if isinstance(request_data.get("contents"), list):
+        contents = request_data["contents"]
+    elif isinstance(request_data.get("generateContentRequest"), dict):
+        gen_req = request_data["generateContentRequest"]
+        if isinstance(gen_req.get("contents"), list):
+            contents = gen_req["contents"]
+
+    if contents is not None:
+        for content in contents:
+            if not isinstance(content, dict):
+                continue
+            parts = content.get("parts")
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_length = len(part["text"])
+                    if text_length > 0:
                         total_tokens += max(1, text_length // 4)
 
-    # 如果有generateContentRequest字段
-    elif "generateContentRequest" in request_data:
-        gen_request = request_data["generateContentRequest"]
-        if "contents" in gen_request:
-            for content in gen_request["contents"]:
-                if "parts" in content:
-                    for part in content["parts"]:
-                        if "text" in part:
-                            text_length = len(part["text"])
-                            total_tokens += max(1, text_length // 4)
-
-    # 返回Gemini格式的响应
     return JSONResponse(content={"totalTokens": total_tokens})

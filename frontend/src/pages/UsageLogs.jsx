@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  BarChart3,
   CheckCircle,
   Clock,
   Cpu,
@@ -11,12 +10,14 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import Select from "../components/Select";
 import api from "../api";
+import { formatErrorDisplay } from "../utils/errorFormat";
 
 const PAGE_SIZES = [20, 50, 100, 200].map((n) => ({ value: n, label: `每页 ${n}` }));
+const MAX_JSON_PREVIEW_CHARS = 50000;
 
 function formatTime(ts) {
   const d = new Date(ts * 1000);
@@ -31,13 +32,14 @@ function formatTokens(n) {
   return String(n);
 }
 
-function formatMaybeJson(text) {
-  if (typeof text !== "string") return JSON.stringify(text ?? null, null, 2);
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
+function formatMaybeJson(text, expandFull = false) {
+  const parsed = formatErrorDisplay(text);
+  if (parsed.isHtml) return parsed.summary;
+  const raw = parsed.raw || "";
+  if (!expandFull && raw.length > MAX_JSON_PREVIEW_CHARS) {
+    return `${raw.slice(0, MAX_JSON_PREVIEW_CHARS)}\n…（内容过长，共 ${raw.length} 字符，点击“显示完整内容”查看全部）`;
   }
+  return raw;
 }
 
 export default function UsageLogs() {
@@ -50,18 +52,49 @@ export default function UsageLogs() {
   const [formatFilter, setFormatFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [statusCodeFilter, setStatusCodeFilter] = useState("");
+  const [debouncedModel, setDebouncedModel] = useState("");
+  const [debouncedStatusCode, setDebouncedStatusCode] = useState("");
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [message, setMessage] = useState(null);
   const [detail, setDetail] = useState(null);
   const [detailBody, setDetailBody] = useState(null);
   const [detailBodyLoading, setDetailBodyLoading] = useState(false);
-  const [copyStatus, setCopyStatus] = useState(null); // null | "ok" | "fail"，请求体详细日志复制结果，弹窗内就地反馈
-
-  // 时间范围（小时）
+  const [showFullBody, setShowFullBody] = useState(false);
+  const [copyStatus, setCopyStatus] = useState(null);
   const [rangeHours, setRangeHours] = useState(24);
+  const listAbortRef = useRef(null);
+  const statsAbortRef = useRef(null);
+  const bodyAbortRef = useRef(null);
 
-  const fetchLogs = useCallback(async () => {
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedModel(modelFilter);
+      setDebouncedStatusCode(statusCodeFilter);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [modelFilter, statusCodeFilter]);
+
+  useEffect(() => {
+    if (!detail && !detailBody) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        if (detailBody) {
+          bodyAbortRef.current?.abort();
+          setDetailBody(null);
+        } else {
+          setDetail(null);
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [detail, detailBody]);
+
+  const fetchLogs = useCallback(async (startTimestamp) => {
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
     setLoading(true);
     try {
       const params = {
@@ -70,45 +103,57 @@ export default function UsageLogs() {
         status: statusFilter,
       };
       if (formatFilter) params.api_format = formatFilter;
-      if (modelFilter.trim()) params.model_name = modelFilter.trim();
-      const code = parseInt(statusCodeFilter, 10);
-      if (statusCodeFilter.trim() !== "" && Number.isInteger(code)) params.status_code = code;
-      if (rangeHours > 0) params.start_timestamp = Math.floor(Date.now() / 1000) - rangeHours * 3600;
+      if (debouncedModel.trim()) params.model_name = debouncedModel.trim();
+      const code = parseInt(debouncedStatusCode, 10);
+      if (debouncedStatusCode.trim() !== "" && Number.isInteger(code)) params.status_code = code;
+      if (rangeHours > 0) params.start_timestamp = startTimestamp ?? (Math.floor(Date.now() / 1000) - rangeHours * 3600);
 
-      const res = await api.get("/usage-logs/list", { params });
+      const res = await api.get("/usage-logs/list", { params, signal: controller.signal });
       setItems(res.data.items);
       setTotal(res.data.total);
     } catch (err) {
+      if (err.code === "ERR_CANCELED" || err.name === "CanceledError") return;
       setMessage({ type: "error", text: err.response?.data?.detail || "加载日志失败" });
     } finally {
-      setLoading(false);
+      if (listAbortRef.current === controller) {
+        listAbortRef.current = null;
+        setLoading(false);
+      }
     }
-  }, [page, pageSize, statusFilter, formatFilter, modelFilter, statusCodeFilter, rangeHours]);
+  }, [page, pageSize, statusFilter, formatFilter, debouncedModel, debouncedStatusCode, rangeHours]);
 
-  const fetchStats = useCallback(async () => {
+  const fetchStats = useCallback(async (startTimestamp) => {
+    statsAbortRef.current?.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
     try {
       const params = {};
-      if (rangeHours > 0) params.start_timestamp = Math.floor(Date.now() / 1000) - rangeHours * 3600;
+      if (rangeHours > 0) params.start_timestamp = startTimestamp ?? (Math.floor(Date.now() / 1000) - rangeHours * 3600);
       if (formatFilter) params.api_format = formatFilter;
-      if (modelFilter.trim()) params.model_name = modelFilter.trim();
-      const res = await api.get("/usage-logs/stats", { params });
+      if (debouncedModel.trim()) params.model_name = debouncedModel.trim();
+      const res = await api.get("/usage-logs/stats", { params, signal: controller.signal });
       setStats(res.data);
-    } catch (err) {
-      /* 统计失败不阻塞 */
+    } catch {
+      /* 统计失败或被取消不阻塞 */
     }
-  }, [rangeHours, formatFilter, modelFilter]);
+  }, [rangeHours, formatFilter, debouncedModel]);
 
   useEffect(() => {
-    fetchLogs();
-  }, [fetchLogs]);
+    const startTs = rangeHours > 0 ? Math.floor(Date.now() / 1000) - rangeHours * 3600 : undefined;
+    fetchLogs(startTs);
+    return () => listAbortRef.current?.abort();
+  }, [fetchLogs, rangeHours]);
 
   useEffect(() => {
-    fetchStats();
-  }, [fetchStats]);
+    const startTs = rangeHours > 0 ? Math.floor(Date.now() / 1000) - rangeHours * 3600 : undefined;
+    fetchStats(startTs);
+    return () => statsAbortRef.current?.abort();
+  }, [fetchStats, rangeHours]);
 
   const refresh = () => {
-    fetchLogs();
-    fetchStats();
+    const startTs = rangeHours > 0 ? Math.floor(Date.now() / 1000) - rangeHours * 3600 : undefined;
+    fetchLogs(startTs);
+    fetchStats(startTs);
   };
 
   const clearLogs = async () => {
@@ -141,19 +186,28 @@ export default function UsageLogs() {
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
-  // 请求体详细日志：按索引从磁盘读取
   const openRequestBody = async () => {
     if (!detail?.request_log_file) return;
+    bodyAbortRef.current?.abort();
+    const controller = new AbortController();
+    bodyAbortRef.current = controller;
     setCopyStatus(null);
+    setShowFullBody(false);
     setDetailBodyLoading(true);
     try {
-      const res = await api.get("/usage-logs/request-body", { params: { path: detail.request_log_file } });
+      const res = await api.get("/usage-logs/request-body", {
+        params: { path: detail.request_log_file },
+        signal: controller.signal,
+      });
       setDetailBody(res.data);
     } catch (err) {
-      // 文件可能已被清理或手动删除，仅在详情弹窗内提示，不弹全局错误
+      if (err.code === "ERR_CANCELED" || err.name === "CanceledError") return;
       setDetailBody({ __missing: true, __message: err.response?.data?.detail || "详细日志文件不存在或已清理" });
     } finally {
-      setDetailBodyLoading(false);
+      if (bodyAbortRef.current === controller) {
+        bodyAbortRef.current = null;
+        setDetailBodyLoading(false);
+      }
     }
   };
 
@@ -389,11 +443,33 @@ export default function UsageLogs() {
 
       {/* 详情弹窗 */}
       {detail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" onClick={() => setDetail(null)}>
-          <div className="card max-w-lg w-full max-h-[80vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60"
+          onClick={() => {
+            bodyAbortRef.current?.abort();
+            setDetail(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="请求详情"
+            className="card max-w-lg w-full max-h-[80vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-semibold text-purple-400">请求详情</h3>
-              <button onClick={() => setDetail(null)} className="text-gray-400 hover:text-white">✕</button>
+              <button
+                type="button"
+                aria-label="关闭请求详情"
+                onClick={() => {
+                  bodyAbortRef.current?.abort();
+                  setDetail(null);
+                }}
+                className="text-gray-400 hover:text-white"
+              >
+                ✕
+              </button>
             </div>
             <div className="space-y-2 text-sm">
               {[
@@ -417,19 +493,31 @@ export default function UsageLogs() {
                   <span className="text-gray-200 text-right break-all">{v}</span>
                 </div>
               ))}
-              {detail.error_message && (
-                <div>
-                  <div className="text-gray-500 mb-1">错误信息</div>
-                  <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 text-xs text-red-300 break-all">
-                    {detail.error_message}
+              {detail.error_message && (() => {
+                const formatted = formatErrorDisplay(detail.error_message);
+                return (
+                  <div>
+                    <div className="text-gray-500 mb-1">错误信息</div>
+                    <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 text-xs text-red-300 break-words whitespace-pre-wrap">
+                      {formatted.summary}
+                    </div>
+                    {formatted.isHtml && (
+                      <details className="mt-1.5 text-xs">
+                        <summary className="cursor-pointer text-gray-400 hover:text-gray-200">查看原始 HTML 响应</summary>
+                        <pre className="mt-1 bg-dark-800 border border-dark-600 rounded-lg p-2 overflow-auto max-h-48 text-gray-300 whitespace-pre-wrap break-all">
+                          {formatted.raw}
+                        </pre>
+                      </details>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
               {detail.request_log_file && (
                 <div className="pt-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-gray-500">请求体详细日志</div>
                     <button
+                      type="button"
                       onClick={openRequestBody}
                       disabled={detailBodyLoading}
                       className="btn btn-secondary text-xs px-3 py-1.5 flex items-center gap-1.5"
@@ -450,8 +538,20 @@ export default function UsageLogs() {
 
       {/* 请求体详细日志弹窗 */}
       {detailBody && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/70" onClick={() => setDetailBody(null)}>
-          <div className="card max-w-4xl w-full max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/70"
+          onClick={() => {
+            bodyAbortRef.current?.abort();
+            setDetailBody(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="请求体详细日志"
+            className="card max-w-4xl w-full max-h-[85vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             {detailBody.__missing ? (
               <div className="py-8 text-center text-sm text-gray-400">
                 <AlertTriangle size={28} className="mx-auto mb-3 text-amber-400" />
@@ -465,10 +565,20 @@ export default function UsageLogs() {
               <div className="flex items-center gap-2">
                 {copyStatus === "ok" && <span className="text-xs text-green-400">已复制</span>}
                 {copyStatus === "fail" && <span className="text-xs text-red-400">复制失败</span>}
-                <button onClick={copyDetailBody} className="btn btn-secondary text-xs px-3 py-1.5">
+                <button type="button" onClick={copyDetailBody} className="btn btn-secondary text-xs px-3 py-1.5">
                   复制 JSON
                 </button>
-                <button onClick={() => setDetailBody(null)} className="text-gray-400 hover:text-white">✕</button>
+                <button
+                  type="button"
+                  aria-label="关闭详细日志"
+                  onClick={() => {
+                    bodyAbortRef.current?.abort();
+                    setDetailBody(null);
+                  }}
+                  className="text-gray-400 hover:text-white"
+                >
+                  ✕
+                </button>
               </div>
             </div>
             <p className="text-xs text-gray-500 mb-3">
@@ -484,19 +594,51 @@ export default function UsageLogs() {
                 <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200">{JSON.stringify(detailBody.request_headers || {}, null, 2)}</pre>
               </div>
               <div>
-                <div className="text-gray-400 mb-1">请求体</div>
-                <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200">{JSON.stringify(detailBody.request_body ?? {}, null, 2)}</pre>
-              </div>
-              {detailBody.response_body && (
-                <div>
-                  <div className="text-gray-400 mb-1">上游响应</div>
-                  <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200 whitespace-pre-wrap break-all">{formatMaybeJson(detailBody.response_body)}</pre>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-gray-400">请求体</span>
+                  {(() => {
+                    const reqText = JSON.stringify(detailBody.request_body ?? {}, null, 2);
+                    if (reqText.length <= MAX_JSON_PREVIEW_CHARS) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setShowFullBody((v) => !v)}
+                        className="text-purple-400 hover:text-purple-300"
+                      >
+                        {showFullBody ? "收起预览" : `显示完整内容 (${Math.round(reqText.length / 1024)} KB)`}
+                      </button>
+                    );
+                  })()}
                 </div>
-              )}
+                <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200">
+                  {formatMaybeJson(detailBody.request_body ?? {}, showFullBody)}
+                </pre>
+              </div>
+              {detailBody.response_body && (() => {
+                const formatted = formatErrorDisplay(detailBody.response_body);
+                return (
+                  <div>
+                    <div className="text-gray-400 mb-1">上游响应</div>
+                    <pre className="bg-dark-800 border border-dark-600 rounded-lg p-2.5 overflow-x-auto text-gray-200 whitespace-pre-wrap break-words">
+                      {formatted.isHtml ? formatted.summary : formatMaybeJson(detailBody.response_body, showFullBody)}
+                    </pre>
+                    {formatted.isHtml && (
+                      <details className="mt-1.5">
+                        <summary className="cursor-pointer text-gray-400 hover:text-gray-200">查看原始 HTML</summary>
+                        <pre className="mt-1 bg-dark-800 border border-dark-600 rounded-lg p-2 overflow-auto max-h-48 text-gray-300 whitespace-pre-wrap break-all">
+                          {formatted.raw}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()}
               {detailBody.error_message && (
                 <div>
                   <div className="text-gray-400 mb-1">错误摘要</div>
-                  <pre className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 overflow-x-auto text-red-300 whitespace-pre-wrap break-all">{detailBody.error_message}</pre>
+                  <pre className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5 overflow-x-auto text-red-300 whitespace-pre-wrap break-words">
+                    {formatErrorDisplay(detailBody.error_message).summary}
+                  </pre>
                 </div>
               )}
             </div>

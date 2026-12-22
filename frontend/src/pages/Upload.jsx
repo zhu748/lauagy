@@ -1,4 +1,4 @@
-import { CheckCircle, FileJson, Loader2, Trash2, Upload, X } from "lucide-react";
+import { CheckCircle, FileJson, Loader2, Upload, X } from "lucide-react";
 import { useRef, useState } from "react";
 import api from "../api";
 
@@ -10,9 +10,10 @@ export default function UploadPage() {
   const inputRef = useRef(null);
 
   const addFiles = (fileList) => {
-    const valid = Array.from(fileList).filter(
-      (f) => f.name.endsWith(".json") || f.name.endsWith(".zip")
-    );
+    const valid = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith(".json") || lower.endsWith(".zip");
+    });
     setFiles((prev) => {
       const names = new Set(prev.map((f) => f.name));
       return [...prev, ...valid.filter((f) => !names.has(f.name))];
@@ -21,6 +22,7 @@ export default function UploadPage() {
   };
 
   const removeFile = (name) => {
+    if (uploading) return;
     setFiles((prev) => prev.filter((f) => f.name !== name));
   };
 
@@ -33,10 +35,13 @@ export default function UploadPage() {
       const formData = new FormData();
       files.forEach((f) => formData.append("files", f));
 
-      const res = await api.post("/creds/upload", formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
+      // 不手动设置 Content-Type，交由浏览器自动附带 multipart boundary
+      const res = await api.post("/creds/upload", formData);
       setResults(res.data);
+      const hasErrors = res.data?.results?.some((r) => r.status === "error");
+      if (!hasErrors) {
+        setFiles([]);
+      }
     } catch (err) {
       setResults({
         error: err.response?.data?.detail || "上传失败",
@@ -114,6 +119,7 @@ export default function UploadPage() {
             </h4>
             <div className="flex gap-2">
               <button
+                type="button"
                 onClick={upload}
                 disabled={uploading}
                 className="btn btn-primary text-sm flex items-center gap-1.5 disabled:opacity-50"
@@ -126,6 +132,7 @@ export default function UploadPage() {
                 {uploading ? "上传中..." : "上传文件"}
               </button>
               <button
+                type="button"
                 onClick={() => setFiles([])}
                 disabled={uploading}
                 className="btn btn-secondary text-sm"
@@ -149,8 +156,11 @@ export default function UploadPage() {
                     {(f.size / 1024).toFixed(1)} KB
                   </span>
                   <button
+                    type="button"
+                    aria-label={`移除 ${f.name}`}
+                    disabled={uploading}
                     onClick={() => removeFile(f.name)}
-                    className="text-gray-500 hover:text-red-400"
+                    className="text-gray-500 hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <X size={14} />
                   </button>

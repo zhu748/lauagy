@@ -8,6 +8,9 @@ from typing import List
 
 from src.models import Model, ModelList
 
+_DEFAULT_MODEL_CREATED = int(datetime.now(timezone.utc).timestamp())
+
+
 def create_openai_model_list(
     model_ids: List[str],
     owned_by: str = "google"
@@ -22,13 +25,11 @@ def create_openai_model_list(
     Returns:
         ModelList对象
     """
-    current_timestamp = int(datetime.now(timezone.utc).timestamp())
-    
     models = [
         Model(
             id=model_id,
             object='model',
-            created=current_timestamp,
+            created=_DEFAULT_MODEL_CREATED,
             owned_by=owned_by
         )
         for model_id in model_ids
@@ -66,7 +67,7 @@ def create_gemini_model_list(
             "baseModelId": base_model,
             "version": "001",
             "displayName": model_id,
-            "description": f"Gemini {base_model} model",
+            "description": f"{base_model} model",
             "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
         }
         gemini_models.append(model_info)

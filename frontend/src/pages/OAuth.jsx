@@ -5,7 +5,8 @@ import api from "../api";
 
 export default function OAuth() {
   const [loading, setLoading] = useState(false);
-  const [fetching, setFetching] = useState(false);
+  const [fetchingCallback, setFetchingCallback] = useState(false);
+  const [fetchingUrl, setFetchingUrl] = useState(false);
   const [authUrl, setAuthUrl] = useState("");
   const [callbackUrl, setCallbackUrl] = useState("");
   const [showCallbackInput, setShowCallbackInput] = useState(false);
@@ -17,6 +18,7 @@ export default function OAuth() {
     setLoading(true);
     setMessage(null);
     setAuthUrl("");
+    setCallbackUrl("");
     setCredsContent("");
 
     try {
@@ -34,7 +36,7 @@ export default function OAuth() {
   };
 
   const fetchCredentials = async () => {
-    setFetching(true);
+    setFetchingCallback(true);
     try {
       const res = await api.post("/auth/callback", {});
       setCredsContent(JSON.stringify(res.data.credentials, null, 2));
@@ -48,19 +50,24 @@ export default function OAuth() {
         text: err.response?.data?.detail || "获取凭证失败，请确认已完成授权",
       });
     } finally {
-      setFetching(false);
+      setFetchingCallback(false);
     }
   };
 
   const processCallbackUrl = async () => {
-    if (!callbackUrl.trim()) {
+    const trimmed = callbackUrl.trim();
+    if (!trimmed) {
       setMessage({ type: "error", text: "请粘贴完整的回调URL" });
       return;
     }
-    setFetching(true);
+    if (!/^https?:\/\//i.test(trimmed)) {
+      setMessage({ type: "error", text: "回调 URL 必须以 http:// 或 https:// 开头" });
+      return;
+    }
+    setFetchingUrl(true);
     try {
       const res = await api.post("/auth/callback-url", {
-        callback_url: callbackUrl.trim(),
+        callback_url: trimmed,
       });
       setCredsContent(JSON.stringify(res.data.credentials, null, 2));
       setMessage({
@@ -73,14 +80,30 @@ export default function OAuth() {
         text: err.response?.data?.detail || "从回调URL获取凭证失败",
       });
     } finally {
-      setFetching(false);
+      setFetchingUrl(false);
     }
   };
 
-  const copyUrl = () => {
-    navigator.clipboard.writeText(authUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+  const copyUrl = async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(authUrl);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = authUrl;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setMessage({ type: "error", text: "复制失败，请手动选中链接复制" });
+    }
   };
 
   const downloadCreds = () => {
@@ -190,11 +213,12 @@ export default function OAuth() {
                   rows={3}
                 />
                 <button
+                  type="button"
                   onClick={processCallbackUrl}
-                  disabled={fetching}
+                  disabled={fetchingUrl || fetchingCallback}
                   className="btn btn-secondary text-sm flex items-center gap-2 disabled:opacity-50"
                 >
-                  {fetching && <Loader2 className="animate-spin" size={14} />}
+                  {fetchingUrl && <Loader2 className="animate-spin" size={14} />}
                   从回调URL获取凭证
                 </button>
               </div>
@@ -203,11 +227,12 @@ export default function OAuth() {
 
           {/* 获取凭证按钮 */}
           <button
+            type="button"
             onClick={fetchCredentials}
-            disabled={fetching}
+            disabled={fetchingCallback || fetchingUrl}
             className="btn btn-primary flex items-center gap-2 disabled:opacity-50"
           >
-            {fetching && <Loader2 className="animate-spin" size={18} />}
+            {fetchingCallback && <Loader2 className="animate-spin" size={18} />}
             获取 Antigravity 凭证
           </button>
         </div>

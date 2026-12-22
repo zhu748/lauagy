@@ -21,8 +21,10 @@ from src.credential_manager import record_api_call_result, set_cred_disabled
 
 # ==================== 错误检查与处理 ====================
 
-async def check_should_auto_ban(status_code: int) -> bool:
-    """检查是否应该触发自动封禁"""
+async def check_should_auto_ban(status_code: int, *, allow_auto_ban: bool = True) -> bool:
+    """检查是否应该触发自动封禁（HTML 网关 403 等非账号问题由上游分类器拦截）"""
+    if not allow_auto_ban:
+        return False
     return (
         await get_auto_ban_enabled()
         and status_code in await get_auto_ban_error_codes()
@@ -43,6 +45,8 @@ async def handle_error_with_retry(
     attempt: int,
     max_retries: int,
     retry_interval: float,
+    *,
+    allow_auto_ban: bool = True,
 ) -> bool:
     """
     统一处理错误和重试决策（纯决策，不在此处休眠——等待由调用方在
@@ -52,7 +56,7 @@ async def handle_error_with_retry(
     1. 429错误(速率限制)
     2. 503错误(服务不可用)
     3. 500错误(服务临时不可用)
-    4. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置)
+    4. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置，且 allow_auto_ban=True)
 
     Args:
         retry_interval: 已废弃参数，仅为兼容既有调用签名保留，不再使用
@@ -61,7 +65,7 @@ async def handle_error_with_retry(
         bool: True表示需要继续重试，False表示不需要重试
     """
     # 优先检查自动封禁
-    if await check_should_auto_ban(status_code):
+    if await check_should_auto_ban(status_code, allow_auto_ban=allow_auto_ban):
         await handle_auto_ban(status_code, email)
 
         # 自动封禁后，仍然尝试重试（会在下次循环中自动获取新凭证）

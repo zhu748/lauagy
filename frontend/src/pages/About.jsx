@@ -1,7 +1,9 @@
-import { ExternalLink, Github, Info, RefreshCw, Rocket, Zap } from "lucide-react";
+import { Check, ExternalLink, Github, Info, RefreshCw, Rocket, Zap } from "lucide-react";
+import { useState } from "react";
 import { getBasePath } from "../basePath.js";
 
 export default function About({ version, onCheckUpdate, checkingUpdate }) {
+  const [copiedLabel, setCopiedLabel] = useState("");
   const apiBase = `${window.location.origin}${getBasePath()}`;
   const apiEndpoints = [
     { label: "OpenAI 格式", value: `${apiBase}v1/chat/completions` },
@@ -9,8 +11,26 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
     { label: "Claude 格式", value: `${apiBase}v1/messages` },
   ];
 
-  const copyText = (text) => {
-    navigator.clipboard.writeText(text);
+  const copyText = async (label, text) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      }
+      setCopiedLabel(label);
+      setTimeout(() => setCopiedLabel((prev) => (prev === label ? "" : prev)), 1500);
+    } catch {
+      // ignore copy failure
+    }
   };
 
   return (
@@ -25,12 +45,15 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
           {apiEndpoints.map((ep) => (
             <div key={ep.label} className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 text-sm">
               <span className="text-gray-500 sm:w-24 flex-shrink-0">{ep.label}</span>
-              <code
-                className="bg-dark-800 border border-dark-600 rounded px-2 py-1 text-xs text-gray-300 cursor-pointer hover:text-white break-all"
-                onClick={() => copyText(ep.value)}
+              <button
+                type="button"
+                onClick={() => copyText(ep.label, ep.value)}
+                className="text-left bg-dark-800 border border-dark-600 rounded px-2 py-1 text-xs font-mono text-gray-300 hover:text-white hover:border-purple-500/50 break-all inline-flex items-center gap-2 transition-colors"
+                title="点击复制"
               >
-                {ep.value}
-              </code>
+                <span>{ep.value}</span>
+                {copiedLabel === ep.label && <Check size={13} className="text-emerald-400 flex-shrink-0" />}
+              </button>
             </div>
           ))}
         </div>
@@ -55,7 +78,7 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
         </p>
         <div className="flex flex-wrap items-center gap-4 mt-4">
           <a
-            href="https://github.com/zhu748/agy2api"
+            href="https://github.com/zhu748/lauagy"
             target="_blank"
             rel="noopener noreferrer"
             className="text-purple-400 hover:text-purple-300 text-sm flex items-center gap-1.5"
@@ -65,6 +88,7 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
             <ExternalLink size={12} />
           </a>
           <button
+            type="button"
             onClick={onCheckUpdate}
             disabled={checkingUpdate}
             className="text-blue-400 hover:text-blue-300 text-sm flex items-center gap-1.5 disabled:opacity-50"
@@ -76,13 +100,19 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
             )}
             {checkingUpdate ? "检查中..." : "检查更新"}
           </button>
-          {version?.check_update && version?.has_update && (
+          {version?.check_update && version?.update_error && (
+            <span className="text-amber-400 text-sm flex items-center gap-1.5">
+              <Info size={14} />
+              检查更新失败: {version.update_error}
+            </span>
+          )}
+          {version?.check_update && !version?.update_error && version?.has_update && (
             <span className="text-emerald-400 text-sm flex items-center gap-1.5">
               <Info size={14} />
               有新版本可用: {version.latest_version}
             </span>
           )}
-          {version?.check_update && version?.has_update === false && (
+          {version?.check_update && !version?.update_error && version?.has_update === false && (
             <span className="text-gray-400 text-sm flex items-center gap-1.5">
               <Info size={14} />
               已是最新版本
@@ -142,11 +172,11 @@ export default function About({ version, onCheckUpdate, checkingUpdate }) {
       {version && (
         <div className="card">
           <h3 className="text-base font-semibold text-gray-300 mb-3">版本信息</h3>
-          <div className="grid grid-cols-2 gap-3 text-sm">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <div className="text-gray-500">
               当前版本: <span className="text-gray-300">{version.version || "-"}</span>
             </div>
-            <div className="text-gray-500">
+            <div className="text-gray-500 break-all">
               构建哈希: <span className="text-gray-300">{version.full_hash || "-"}</span>
             </div>
             <div className="text-gray-500">

@@ -13,6 +13,7 @@
 """
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import json
 import time
@@ -28,12 +29,14 @@ _KEY_PREFIX = "agy2api:sess:"
 # Redis 客户端（None = 未启用，使用内存后端）
 _redis_client = None
 
-# 内存后端: {session_key: (email, expire_at)}
-_memory_store: Dict[str, tuple] = {}
+# 内存后端: OrderedDict {session_key: (email, expire_at)}，支持 O(1) LRU 淘汰
+_memory_store: "OrderedDict[str, tuple]" = OrderedDict()
 _memory_lock = asyncio.Lock()
 
-# 内存后端容量上限（防止无限增长），超限时清理过期项后仍超限则丢弃最旧的
+# 内存后端容量上限（防止无限增长）
 _MEMORY_MAX_ENTRIES = 50000
+# 派生会话 key 时对超长 inline base64 数据改为摘要，避免序列化数 MB 图片
+_MAX_INLINE_DATA_CHARS = 1024
 
 
 def _now() -> float:
@@ -79,21 +82,32 @@ async def close() -> None:
         except Exception:
             pass
         _redis_client = None
-    _memory_store.clear()
+    async with _memory_lock:
+        _memory_store.clear()
 
 
 # ====================== 会话 key 派生 ======================
+
+def _compact_for_hash(value: Any) -> Any:
+    """对大体积 base64 字段做长度+哈希摘要，避免 session key 派生时全量序列化。"""
+    if isinstance(value, dict):
+        result = {}
+        for k, v in value.items():
+            if k == "data" and isinstance(v, str) and len(v) > _MAX_INLINE_DATA_CHARS:
+                digest = hashlib.sha256(v.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                result[k] = f"<len:{len(v)}:sha256:{digest}>"
+            else:
+                result[k] = _compact_for_hash(v)
+        return result
+    if isinstance(value, list):
+        return [_compact_for_hash(item) for item in value]
+    return value
+
 
 def derive_session_key(model_name: str, gemini_request: Dict[str, Any]) -> Optional[str]:
     """
     从规范化后的 Gemini 请求派生会话 key:
     hash(模型 + systemInstruction 或 第一条 user 消息)
-
-    必须在格式转换完成后调用（openai2gemini / anthropic2gemini / 原生 gemini 都已
-    转成 Gemini 格式），保证不同 API 格式的相同内容派生相同的 key。
-
-    Returns:
-        "auto:<hash>" 或 None（无法派生时）
     """
     if not isinstance(gemini_request, dict):
         return None
@@ -127,9 +141,9 @@ def derive_session_key(model_name: str, gemini_request: Dict[str, Any]) -> Optio
 
 
 def _stable_json(value: Any) -> Optional[str]:
-    """稳定序列化（排序键），失败返回 None"""
+    """稳定序列化（排序键并摘要大体积 base64），失败返回 None"""
     try:
-        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+        return json.dumps(_compact_for_hash(value), sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         return None
 
@@ -158,7 +172,7 @@ async def get_session_binding(session_key: str) -> Optional[str]:
 
 
 async def set_session_binding(session_key: str, email: str) -> None:
-    """写入/刷新会话绑定（凭证亲和成功后调用）。后端故障仅告警。"""
+    """写入/刷新会话绑定（凭证亲和成功后调用）。Redis 成功时不再重复写入内存。"""
     if not session_key or not email:
         return
 
@@ -168,6 +182,7 @@ async def set_session_binding(session_key: str, email: str) -> None:
             await client.setex(
                 f"{_KEY_PREFIX}{session_key}", SESSION_BINDING_TTL, email
             )
+            return
         except Exception as e:
             log.warning(f"Redis set 会话绑定失败: {e}")
 
@@ -198,24 +213,26 @@ async def _memory_get(session_key: str) -> Optional[str]:
         if not entry:
             return None
         email, expire_at = entry
-        if _now() >= expire_at:
+        now = _now()
+        if now >= expire_at:
             _memory_store.pop(session_key, None)
             return None
-        # 命中续期
-        _memory_store[session_key] = (email, _now() + SESSION_BINDING_TTL)
+        # 命中续期并移动到 LRU 队尾
+        _memory_store[session_key] = (email, now + SESSION_BINDING_TTL)
+        _memory_store.move_to_end(session_key)
         return email
 
 
 async def _memory_set(session_key: str, email: str) -> None:
     async with _memory_lock:
-        # 容量控制：超过上限先清理过期项
+        if session_key in _memory_store:
+            _memory_store[session_key] = (email, _now() + SESSION_BINDING_TTL)
+            _memory_store.move_to_end(session_key)
+            return
         if len(_memory_store) >= _MEMORY_MAX_ENTRIES:
             _cleanup_expired_locked()
-        # 仍超限则丢弃最旧的一半（按过期时间排序）
-        if len(_memory_store) >= _MEMORY_MAX_ENTRIES:
-            sorted_items = sorted(_memory_store.items(), key=lambda kv: kv[1][1])
-            for k, _ in sorted_items[: len(sorted_items) // 2]:
-                _memory_store.pop(k, None)
+        while len(_memory_store) >= _MEMORY_MAX_ENTRIES:
+            _memory_store.popitem(last=False)
         _memory_store[session_key] = (email, _now() + SESSION_BINDING_TTL)
 
 

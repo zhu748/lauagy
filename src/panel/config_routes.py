@@ -3,6 +3,7 @@
 """
 
 import re
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -36,6 +37,7 @@ async def get_config(token: str = Depends(verify_panel_token)):
         current_config["oauth_proxy_url"] = await config.get_oauth_proxy_url()
         current_config["googleapis_proxy_url"] = await config.get_googleapis_proxy_url()
         current_config["antigravity_api_url"] = await config.get_antigravity_api_url()
+        current_config["antigravity_test_model"] = await config.get_antigravity_test_model()
 
         # 自动封禁配置
         current_config["auto_ban_enabled"] = await config.get_auto_ban_enabled()
@@ -78,23 +80,12 @@ async def get_config(token: str = Depends(verify_panel_token)):
         # 服务器配置
         current_config["host"] = await config.get_server_host()
         current_config["port"] = await config.get_server_port()
-        current_config["api_password"] = await config.get_api_password()
-        # 面板密码不再回显（哈希落库后无法展示，也不应回传给前端）；
-        # 前端保存时留空表示不修改
+        # 密码类字段不回显原文；前端保存时留空表示不修改
+        current_config["api_password"] = ""
         current_config["panel_password"] = ""
-
-        # 从数据库读取配置
-        database = await get_database()
-        storage_config = await database.get_all_config()
 
         # 获取环境变量锁定的配置键
         env_locked_keys = get_env_locked_keys()
-
-        # 合并存储系统配置（不覆盖环境变量；面板密码无论何种形态都不回显）
-        for key, value in storage_config.items():
-            if key in env_locked_keys or key == "panel_password":
-                continue
-            current_config[key] = value
 
         return JSONResponse(content={"config": current_config, "env_locked": list(env_locked_keys)})
 
@@ -103,45 +94,159 @@ async def get_config(token: str = Depends(verify_panel_token)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_ALLOWED_CONFIG_KEYS = frozenset({
+    "credentials_dir",
+    "proxy",
+    "oauth_proxy_url",
+    "googleapis_proxy_url",
+    "antigravity_api_url",
+    "antigravity_test_model",
+    "auto_ban_enabled",
+    "auto_ban_error_codes",
+    "retry_429_max_retries",
+    "retry_429_enabled",
+    "retry_429_interval",
+    "anti_truncation_max_attempts",
+    "return_thoughts_to_frontend",
+    "sensitive_words_enabled",
+    "sensitive_words",
+    "ip_whitelist_enabled",
+    "ip_whitelist",
+    "model_rewrite_enabled",
+    "model_rewrite_rules",
+    "usage_log_enabled",
+    "request_log_enabled",
+    "request_log_error_codes",
+    "credential_select_mode",
+    "host",
+    "port",
+    "api_password",
+    "panel_password",
+})
+
+
+def _validate_int_range(value, *, label: str, min_val: int, max_val: Optional[int] = None) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_val:
+        raise HTTPException(status_code=400, detail=f"{label}必须是大于等于 {min_val} 的整数")
+    if max_val is not None and value > max_val:
+        raise HTTPException(status_code=400, detail=f"{label}必须在 {min_val}-{max_val} 之间")
+
+
 @router.post("/save")
 async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_panel_token)):
     """保存配置"""
     try:
 
-        new_config = request.config
+        new_config = dict(request.config)
 
         log.debug(f"收到的配置数据: {list(new_config.keys())}")
 
-        # 验证配置项
+        # 仅允许已知配置键，防止脏键落库
+        unknown_keys = [k for k in new_config if k not in _ALLOWED_CONFIG_KEYS]
+        for k in unknown_keys:
+            new_config.pop(k, None)
+
+        # 代理与端点 URL 校验 + 规范化（去空白与末尾斜杠）
+        if "proxy" in new_config:
+            proxy_val = new_config["proxy"]
+            if not isinstance(proxy_val, str):
+                raise HTTPException(status_code=400, detail="代理地址必须是字符串")
+            proxy_val = proxy_val.strip()
+            if proxy_val:
+                scheme = proxy_val.split("://", 1)[0].lower() if "://" in proxy_val else ""
+                if scheme not in ("http", "https", "socks5", "socks5h"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头",
+                    )
+            new_config["proxy"] = proxy_val
+
+        for url_key, label in (
+            ("oauth_proxy_url", "OAuth 端点 URL"),
+            ("googleapis_proxy_url", "Google APIs 端点 URL"),
+            ("antigravity_api_url", "Antigravity API Endpoint"),
+        ):
+            if url_key in new_config:
+                raw_url = new_config[url_key]
+                if isinstance(raw_url, str) and not raw_url.strip():
+                    # 留空还原默认值
+                    defaults = {
+                        "oauth_proxy_url": "https://oauth2.googleapis.com",
+                        "googleapis_proxy_url": "https://www.googleapis.com",
+                        "antigravity_api_url": config.DEFAULT_ANTIGRAVITY_API_URL,
+                    }
+                    new_config[url_key] = defaults[url_key]
+                    continue
+                try:
+                    normalized = config.normalize_base_url(raw_url, field_name=label)
+                except ValueError as err:
+                    raise HTTPException(status_code=400, detail=str(err))
+                if url_key == "antigravity_api_url" and config.is_locked_sandbox_url(normalized):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"{normalized} 已被 Google 锁定为内部端点（ÜberProxy Error Code 69），"
+                            f"请使用 {config.DEFAULT_ANTIGRAVITY_API_URL}"
+                        ),
+                    )
+                new_config[url_key] = normalized
+
+        if "antigravity_test_model" in new_config:
+            if not isinstance(new_config["antigravity_test_model"], str):
+                raise HTTPException(status_code=400, detail="测试模型必须是字符串")
+            new_config["antigravity_test_model"] = new_config["antigravity_test_model"].strip()
+
+        if "credentials_dir" in new_config:
+            creds_dir = new_config["credentials_dir"]
+            if not isinstance(creds_dir, str) or not creds_dir.strip():
+                raise HTTPException(status_code=400, detail="凭证目录不能为空")
+            new_config["credentials_dir"] = creds_dir.strip()
+
+        # 自动封禁配置
+        if "auto_ban_enabled" in new_config:
+            if not isinstance(new_config["auto_ban_enabled"], bool):
+                raise HTTPException(status_code=400, detail="自动封禁开关必须是布尔值")
+
+        if "auto_ban_error_codes" in new_config:
+            raw_codes = new_config["auto_ban_error_codes"]
+            if isinstance(raw_codes, str):
+                raw_codes = config._parse_int_code_list(raw_codes, [])
+            if not isinstance(raw_codes, list):
+                raise HTTPException(status_code=400, detail="自动封禁错误码必须是数组，如 [403]")
+            cleaned_ban_codes = []
+            for code in raw_codes:
+                if isinstance(code, bool) or not isinstance(code, int) or code < 100 or code > 599:
+                    raise HTTPException(status_code=400, detail=f"错误码必须是 100-599 的整数: {code!r}")
+                if code not in cleaned_ban_codes:
+                    cleaned_ban_codes.append(code)
+            new_config["auto_ban_error_codes"] = sorted(cleaned_ban_codes)
+
+        # 验证重试配置项
         if "retry_429_max_retries" in new_config:
-            if (
-                not isinstance(new_config["retry_429_max_retries"], int)
-                or new_config["retry_429_max_retries"] < 0
-            ):
-                raise HTTPException(status_code=400, detail="最大429重试次数必须是大于等于0的整数")
+            _validate_int_range(new_config["retry_429_max_retries"], label="最大429重试次数", min_val=0, max_val=50)
 
         if "retry_429_enabled" in new_config:
             if not isinstance(new_config["retry_429_enabled"], bool):
                 raise HTTPException(status_code=400, detail="429重试开关必须是布尔值")
 
-        # 验证新的配置项
         if "retry_429_interval" in new_config:
+            if isinstance(new_config["retry_429_interval"], bool):
+                raise HTTPException(status_code=400, detail="429重试间隔必须是有效的数字")
             try:
                 interval = float(new_config["retry_429_interval"])
                 if interval < 0 or interval > 3600:
                     raise HTTPException(status_code=400, detail="429重试间隔必须在0-3600秒之间")
+                new_config["retry_429_interval"] = interval
             except (ValueError, TypeError):
                 raise HTTPException(status_code=400, detail="429重试间隔必须是有效的数字")
 
         if "anti_truncation_max_attempts" in new_config:
-            if (
-                not isinstance(new_config["anti_truncation_max_attempts"], int)
-                or new_config["anti_truncation_max_attempts"] < 1
-                or new_config["anti_truncation_max_attempts"] > 10
-            ):
-                raise HTTPException(
-                    status_code=400, detail="抗截断最大重试次数必须是1-10之间的整数"
-                )
+            _validate_int_range(
+                new_config["anti_truncation_max_attempts"],
+                label="抗截断最大重试次数",
+                min_val=1,
+                max_val=10,
+            )
 
         if "return_thoughts_to_frontend" in new_config:
             if not isinstance(new_config["return_thoughts_to_frontend"], bool):
@@ -252,14 +357,10 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         if "host" in new_config:
             if not isinstance(new_config["host"], str) or not new_config["host"].strip():
                 raise HTTPException(status_code=400, detail="服务器主机地址不能为空")
+            new_config["host"] = new_config["host"].strip()
 
         if "port" in new_config:
-            if (
-                not isinstance(new_config["port"], int)
-                or new_config["port"] < 1
-                or new_config["port"] > 65535
-            ):
-                raise HTTPException(status_code=400, detail="端口号必须是1-65535之间的整数")
+            _validate_int_range(new_config["port"], label="端口号", min_val=1, max_val=65535)
 
         if "api_password" in new_config:
             if not isinstance(new_config["api_password"], str):
@@ -271,7 +372,9 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         # 获取环境变量锁定的配置键
         env_locked_keys = get_env_locked_keys()
 
-        # 面板密码：留空表示不修改；非空且未被环境变量锁定时哈希后落库
+        # 密码类字段：留空表示不修改
+        if "api_password" in new_config and new_config["api_password"] == "":
+            new_config.pop("api_password")
         if "panel_password" in new_config and new_config["panel_password"] == "":
             new_config.pop("panel_password")
 
@@ -294,11 +397,12 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         # 面板密码变更无需集中吊销：会话令牌以存储密码为 HMAC 密钥签名，
         # 密码变更后旧令牌自动失效
 
-        # 构建响应消息（密码类字段不回显原文，面板密码以掩码表示）
+        # 构建响应消息（密码类字段不回显原文，统一以掩码表示）
+        secret_keys = {"panel_password", "api_password"}
         response_data = {
             "message": "配置保存成功",
             "saved_config": {
-                k: ("******" if k == "panel_password" else v)
+                k: ("******" if k in secret_keys else v)
                 for k, v in new_config.items()
                 if k not in env_locked_keys
             },

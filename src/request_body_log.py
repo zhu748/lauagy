@@ -6,8 +6,10 @@
 - 前端查看详情时按索引从磁盘读取；清理/清空日志时同步删除对应文件
 """
 
+import asyncio
 import json
 import os
+import re
 import shutil
 import time
 from typing import Any, Dict, Optional
@@ -20,7 +22,17 @@ from log import log
 REQUEST_LOG_DIR = os.path.join("data", "request_logs")
 
 # 记录时需要脱敏的请求头（小写）
-_SENSITIVE_HEADERS = {"authorization", "cookie", "set-cookie", "x-goog-api-key", "x-api-key"}
+_SENSITIVE_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-goog-api-key",
+    "x-api-key",
+    "x-auth-token",
+    "api-key",
+}
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _sanitize_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
@@ -31,6 +43,11 @@ def _sanitize_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
         else:
             safe[str(key)] = str(value)
     return safe
+
+
+def _sanitize_request_id(request_id: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("_", str(request_id or "").strip()).strip("._")
+    return cleaned[:80] or "unknown"
 
 
 async def record_request_body(
@@ -54,8 +71,8 @@ async def record_request_body(
     ts = time.time()
     date_dir = time.strftime("%Y-%m-%d", time.localtime(ts))
     rel_dir = os.path.join(REQUEST_LOG_DIR, date_dir)
-    file_name = f"{int(ts * 1000)}_{request_id or 'unknown'}.json"
-    # 数据库索引：相对 request_logs 根目录的路径（正斜杠）
+    safe_id = _sanitize_request_id(request_id)
+    file_name = f"{int(ts * 1000)}_{safe_id}.json"
     rel_path = f"{date_dir}/{file_name}"
     full_path = os.path.join(rel_dir, file_name)
 
@@ -75,9 +92,12 @@ async def record_request_body(
     }
 
     try:
-        os.makedirs(rel_dir, exist_ok=True)
+        serialized = await asyncio.to_thread(
+            lambda: json.dumps(entry, ensure_ascii=False, indent=2)
+        )
+        await asyncio.to_thread(os.makedirs, rel_dir, exist_ok=True)
         async with aiofiles.open(full_path, "w", encoding="utf-8") as f:
-            await f.write(json.dumps(entry, ensure_ascii=False, indent=2))
+            await f.write(serialized)
         return rel_path
     except Exception as e:
         log.warning(f"请求体详细日志写入失败（不影响主流程）: {e}")
@@ -85,13 +105,13 @@ async def record_request_body(
 
 
 def _resolve_path(rel_path: str) -> Optional[str]:
-    """把数据库中的相对路径索引解析为磁盘绝对路径（防目录穿越）"""
+    """把数据库中的相对路径索引解析为磁盘绝对路径（防目录穿越与符号链接逃逸）"""
     if not rel_path:
         return None
     normalized = rel_path.replace("\\", "/")
-    root = os.path.normpath(REQUEST_LOG_DIR)
-    full = os.path.normpath(os.path.join(root, normalized))
-    if full != root and not full.startswith(root + os.sep):
+    root = os.path.realpath(REQUEST_LOG_DIR)
+    full = os.path.realpath(os.path.join(root, normalized))
+    if not full.startswith(root + os.sep):
         return None
     return full
 
@@ -106,15 +126,14 @@ def read_request_body_log(rel_path: str) -> Optional[Dict[str, Any]]:
             data = json.load(f)
         return data if isinstance(data, dict) else None
     except Exception:
-        # 文件损坏（可能被手动编辑/删除到一半）也不报错，视为不可读
         return None
 
 
 def clear_request_body_logs(before_timestamp: Optional[float] = None) -> int:
     """
     清理详细日志文件，返回删除的文件数。
-    - before_timestamp=None: 清空全部（删除整个 request_logs 目录后重建）
-    - 否则: 只删除文件名时间戳早于该值的文件
+    - before_timestamp=None: 清空目录内所有子项（保留根目录，兼容 Docker bind mount）
+    - 否则: 只删除文件名时间戳早于该值的文件并清理空日期目录
     """
     root = REQUEST_LOG_DIR
     if not os.path.isdir(root):
@@ -125,15 +144,22 @@ def clear_request_body_logs(before_timestamp: Optional[float] = None) -> int:
         for _dirpath, _dirnames, filenames in os.walk(root):
             count += len(filenames)
         try:
-            shutil.rmtree(root, ignore_errors=True)
-            os.makedirs(root, exist_ok=True)
+            for name in os.listdir(root):
+                target = os.path.join(root, name)
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    try:
+                        os.remove(target)
+                    except OSError:
+                        pass
         except Exception as e:
             log.warning(f"清空请求体详细日志目录失败: {e}")
         return count
 
     cutoff_ms = int(before_timestamp * 1000)
     deleted = 0
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
         for name in filenames:
             try:
                 ts_ms = int(name.split("_", 1)[0])
@@ -145,4 +171,10 @@ def clear_request_body_logs(before_timestamp: Optional[float] = None) -> int:
                     deleted += 1
                 except OSError:
                     pass
+        if os.path.abspath(dirpath) != os.path.abspath(root):
+            try:
+                if not os.listdir(dirpath):
+                    os.rmdir(dirpath)
+            except OSError:
+                pass
     return deleted

@@ -3,6 +3,7 @@ Main Web Integration - Integrates all routers and modules
 集合router并开启主服务
 """
 
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
@@ -12,18 +13,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+import config
 from log import install_logging_capture, log
-
+from src import session_cache
+from src.httpx_client import close_shared_clients
 from src.keepalive import keepalive_service
+from src.storage.database import close_database, get_database
 from src.tasks import create_background_task
-
-# Import managers and utilities
-# credential_manager 已重构为无状态函数模块（无需初始化/关闭）
+from src.usage_log import flush_usage_logs, shutdown_usage_logs
 
 # Import all routers
 from src.router.antigravity.openai import router as antigravity_openai_router
@@ -36,8 +39,6 @@ from src.panel import router as panel_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
-    # 面板"运行日志"捕获：把 uvicorn/标准 logging 桥接到环形缓冲。
-    # 必须在 uvicorn 完成 logging 配置之后执行，故放 lifespan 启动阶段
     try:
         install_logging_capture()
     except Exception as e:
@@ -45,19 +46,32 @@ async def lifespan(app: FastAPI):
 
     log.info("启动 AGY2API 主服务")
 
-    # 启动期安全自检：弱密码/暴露面组合告警
+    # 优先初始化配置缓存与数据库
     try:
-        import config as _config
+        await config.init_config()
+        log.info("配置缓存初始化成功")
+    except Exception as e:
+        log.error(f"配置缓存初始化失败: {e}")
 
-        _weak_passwords = {"pwd", "password", "123456", "admin", ""}
-        _api_pw = await _config.get_api_password()
-        _panel_pw = await _config.get_panel_password()
-        _host = await _config.get_server_host()
-        _weak_hits = [
-            name
-            for name, value in (("API_PASSWORD", _api_pw), ("PANEL_PASSWORD", _panel_pw))
-            if value in _weak_passwords
-        ]
+    try:
+        await get_database()
+        log.info("数据库连接就绪")
+    except Exception as e:
+        log.error(f"数据库初始化失败: {e}")
+
+    # 启动期安全自检：弱密码/暴露面组合告警（兼容明文与 PBKDF2 哈希）
+    try:
+        _weak_passwords = ("pwd", "password", "123456", "admin")
+        _api_pw = await config.get_api_password()
+        _panel_pw = await config.get_panel_password()
+        _host = await config.get_server_host()
+        _weak_hits = []
+        if _api_pw in _weak_passwords or _api_pw == "":
+            _weak_hits.append("API_PASSWORD")
+        if _panel_pw == "" or any(
+            [await config.verify_panel_password(pw) for pw in _weak_passwords]
+        ):
+            _weak_hits.append("PANEL_PASSWORD")
         if _weak_hits:
             log.warning("=" * 60)
             log.warning("安全告警：检测到弱/默认密码（" + ", ".join(_weak_hits) + "）")
@@ -74,28 +88,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"启动期安全自检失败（不影响启动）: {e}")
 
-    # 初始化配置缓存（优先执行）
-    try:
-        import config
-        await config.init_config()
-        log.info("配置缓存初始化成功")
-    except Exception as e:
-        log.error(f"配置缓存初始化失败: {e}")
-
-    # 预热数据库连接（提前暴露配置问题）
-    try:
-        from src.storage.database import get_database
-        await get_database()
-        log.info("数据库连接就绪")
-    except Exception as e:
-        log.error(f"数据库初始化失败: {e}")
-
     # 初始化会话凭证缓存（Redis 可选，未配置时使用内存后端）
     try:
-        import os as os_module
-        from src import session_cache
-
-        redis_url = os_module.getenv("REDIS_URL", "")
+        redis_url = os.getenv("REDIS_URL", "")
         if redis_url:
             await session_cache.init_redis(redis_url)
         else:
@@ -103,64 +98,51 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"会话凭证缓存初始化失败（使用内存后端）: {e}")
 
-    # 环境变量凭据注入（CREDENTIALS_JSON / CREDENTIALS_JSON_2..N）：
-    # 无持久磁盘的 PaaS 部署（Render Free 等）重启后凭据全丢，凭据放在
-    # 环境变量里每次启动自动重建（同 email 覆盖，幂等注入）。导入含
-    # OAuth 刷新等网络请求，放后台任务避免阻塞启动。
+    # 环境变量凭据注入（后台任务，避免阻塞启动）
     try:
         _inject_credentials_from_env()
     except Exception as e:
         log.warning(f"环境变量凭据注入调度失败（不影响启动）: {e}")
 
-    # 出站保活（KEEPALIVE_URL，未配置时不启动、零开销，见 src/keepalive.py）：
-    # 定期 GET 目标 URL 自我唤醒，防 Render 等免费平台冻结闲置实例。
+    # 出站保活（KEEPALIVE_URL，未配置时不启动、零开销）
     try:
         await keepalive_service.start()
     except Exception as e:
         log.warning(f"保活服务启动失败（不影响主服务）: {type(e).__name__} - {e}")
 
-    # OAuth回调服务器将在需要时按需启动
-
     yield
 
-    # 清理资源
+    # 清理资源（先停保活与日志队列，再关闭数据库与 HTTP 连接池）
     log.info("开始关闭 AGY2API 主服务")
 
-    # 关闭凭证管理器与数据库
     try:
-        from src.usage_log import flush_usage_logs
+        await keepalive_service.stop()
+    except Exception as e:
+        log.debug(f"停止保活任务时出错: {e}")
+
+    try:
+        await shutdown_usage_logs()
         await flush_usage_logs()
         log.info("请求日志队列已落库")
     except Exception as e:
         log.error(f"落库请求日志时出错: {e}")
 
     try:
-        from src.storage.database import close_database
         await close_database()
         log.info("数据库已关闭")
     except Exception as e:
         log.error(f"关闭数据库时出错: {e}")
 
-    # 关闭共享 httpx 客户端（释放连接池）
     try:
-        from src.httpx_client import close_shared_clients
         await close_shared_clients()
         log.info("HTTP 客户端已关闭")
     except Exception as e:
         log.error(f"关闭 HTTP 客户端时出错: {e}")
 
-    # 关闭会话凭证缓存
     try:
-        from src import session_cache
         await session_cache.close()
     except Exception as e:
         log.debug(f"关闭会话缓存时出错: {e}")
-
-    # 停止出站保活任务（幂等；未启动时为空操作）
-    try:
-        await keepalive_service.stop()
-    except Exception as e:
-        log.debug(f"停止保活任务时出错: {e}")
 
     log.info("AGY2API 主服务已停止")
 
@@ -195,12 +177,7 @@ def _collect_env_credentials() -> list[dict]:
 
 
 def _inject_credentials_from_env() -> None:
-    """启动期凭据注入调度（fire-and-forget 后台任务，不阻塞启动）。
-
-    每条凭据走面板同款导入链路（_import_single_credential）：缺失字段
-    自动补齐、同 email 覆盖，天然幂等——重启即重建，适配无持久磁盘的
-    PaaS（Render Free 等）部署。
-    """
+    """启动期凭据注入调度（fire-and-forget 后台任务，不阻塞启动）。"""
     payloads = _collect_env_credentials()
     if not payloads:
         return
@@ -238,6 +215,17 @@ class IPWhitelistMiddleware:
     其余请求直接返回 403。白名单为空时不做任何限制（热更新即时生效）。
     """
 
+    _JSON_PREFIXES = (
+        "/v1/",
+        "/v1beta/",
+        "/config/",
+        "/creds/",
+        "/auth/",
+        "/usage-logs/",
+        "/logs/",
+        "/version/",
+    )
+
     def __init__(self, app):
         self.app = app
 
@@ -246,12 +234,9 @@ class IPWhitelistMiddleware:
             await self.app(scope, receive, send)
             return
 
-        import config
-
         try:
             enabled, rules = await config.get_ip_whitelist_rules()
         except Exception as e:
-            # 配置读取失败时放行，避免锁定全部流量
             log.error(f"读取 IP 白名单配置失败，已放行本次请求: {e}")
             await self.app(scope, receive, send)
             return
@@ -263,7 +248,7 @@ class IPWhitelistMiddleware:
                 headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers", [])}
                 accept = headers.get("accept", "")
                 response: JSONResponse | PlainTextResponse
-                if "application/json" in accept or scope["path"].startswith(("/v1/", "/config/")):
+                if "application/json" in accept or scope.get("path", "").startswith(self._JSON_PREFIXES):
                     response = JSONResponse(
                         status_code=403,
                         content={"error": {"message": "IP not allowed", "code": 403}},
@@ -279,15 +264,12 @@ class IPWhitelistMiddleware:
 class PathPrefixMiddleware:
     """
     路径前缀剥离中间件（纯 ASGI）
-
-    反代保留路径前缀时（如 location /AGY2API/ 搭配不带 URI 的 proxy_pass），
-    请求路径形如 /AGY2API/xxx。配置 PATH_PREFIX 后，中间件在路由匹配前
-    剥掉该前缀；未配置时请求原样下发。
     """
 
     def __init__(self, app, prefix: str):
         self.app = app
         self.prefix = prefix
+        self.prefix_bytes = prefix.encode("utf-8")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -295,10 +277,8 @@ class PathPrefixMiddleware:
             if path == self.prefix or path.startswith(self.prefix + "/"):
                 scope["path"] = path[len(self.prefix):] or "/"
                 raw_path = scope.get("raw_path")
-                if isinstance(raw_path, bytes) and raw_path.startswith(
-                    self.prefix.encode("ascii")
-                ):
-                    scope["raw_path"] = raw_path[len(self.prefix):] or b"/"
+                if isinstance(raw_path, bytes) and raw_path.startswith(self.prefix_bytes):
+                    scope["raw_path"] = raw_path[len(self.prefix_bytes):] or b"/"
         await self.app(scope, receive, send)
 
 
@@ -310,21 +290,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS 中间件：默认不启用（仅同源访问，面板与文档均不受影响）。
-# 需要跨域访问时通过 CORS_ALLOW_ORIGINS 显式放行，逗号分隔，例如：
-#   CORS_ALLOW_ORIGINS=https://panel.example.com,https://app.example.com
-# 安全说明：不再默认放行任意来源 —— 与开放鉴权端点叠加时，
-# 任意网页均可读取响应体（含 /creds/download-all 凭证导出）。
+# CORS 中间件：默认不启用（仅同源访问）；通配符 * 禁止与 allow_credentials=True 组合
 _cors_origins = [
     origin.strip()
     for origin in os.environ.get("CORS_ALLOW_ORIGINS", "").split(",")
     if origin.strip()
 ]
 if _cors_origins:
+    allow_creds = "*" not in _cors_origins
+    if not allow_creds:
+        log.warning("CORS_ALLOW_ORIGINS 含 '*'，已自动禁用 allow_credentials 以避免安全风险")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins,
-        allow_credentials=True,
+        allow_credentials=allow_creds,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -335,52 +314,36 @@ else:
 # IP 白名单中间件（先于 CORS 与所有路由执行）
 app.add_middleware(IPWhitelistMiddleware)
 
-# 路径前缀剥离中间件（配置 PATH_PREFIX 时启用，先于白名单与所有路由执行，
-# 使反代保留前缀的请求按剥掉前缀后的路径匹配路由）
+# 路径前缀剥离中间件（配置 PATH_PREFIX 时启用，先于白名单与所有路由执行）
 path_prefix = os.environ.get("PATH_PREFIX", "").rstrip("/")
 if path_prefix:
     app.add_middleware(PathPrefixMiddleware, prefix=path_prefix)
     log.info(f"已启用路径前缀剥离: {path_prefix}")
 
 # 挂载路由器
-# Antigravity路由 - 处理OpenAI格式请求并转换为Antigravity API
 app.include_router(antigravity_openai_router, prefix="", tags=["Antigravity OpenAI API"])
-
-# Antigravity路由 - 处理Gemini格式请求并转换为Antigravity API
 app.include_router(antigravity_gemini_router, prefix="", tags=["Antigravity Gemini API"])
-
-# Antigravity模型列表路由 - 处理Gemini格式的模型列表请求
 app.include_router(antigravity_model_list_router, prefix="", tags=["Antigravity Model List"])
-
-# Antigravity Anthropic Messages 路由 - Anthropic Messages 格式兼容
 app.include_router(antigravity_anthropic_router, prefix="", tags=["Antigravity Anthropic Messages"])
-
-# Panel路由 - 包含认证、凭证管理和控制面板功能
 app.include_router(panel_router, prefix="", tags=["Panel Interface"])
 
-# 静态文件路由 - 服务docs目录下的文件（目录不存在时跳过）
-if os.path.isdir("docs"):
-    app.mount("/docs", StaticFiles(directory="docs"), name="docs")
+# 静态文件路由 - 使用项目根目录绝对路径定位 docs/
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+_DOCS_DIR = os.path.join(_PROJECT_ROOT, "docs")
+if os.path.isdir(_DOCS_DIR):
+    app.mount("/docs", StaticFiles(directory=_DOCS_DIR), name="docs")
 
 
 async def _resolve_server_bind_address() -> tuple:
     """
     解析服务绑定地址：环境变量优先，其次数据库配置，最后默认值。
-
-    在临时事件循环中读取数据库配置后立即关闭数据库引擎——异步引擎
-    绑定在创建它的事件循环上，若保留到 uvicorn 的新循环会报
-    "attached to a different loop"。关闭后应用启动时（lifespan）会
-    在正确的循环中重新初始化。
     """
-    import config
-
     host = port = None
     try:
         host = await config.get_server_host()
         port = await config.get_server_port()
     finally:
         try:
-            from src.storage.database import close_database
             await close_database()
         except Exception:
             pass
@@ -389,9 +352,6 @@ async def _resolve_server_bind_address() -> tuple:
 
 def main():
     """主启动函数：uvicorn 直接运行 ASGI 应用"""
-    import asyncio
-    import uvicorn
-
     workers = int(os.environ.get("WORKERS", 1))
 
     # 绑定地址：环境变量 > 面板(数据库)配置 > 默认值。

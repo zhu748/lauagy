@@ -193,7 +193,7 @@ def filter_invalid_thinking_blocks(messages: List[Dict[str, Any]]) -> None:
 
 def _anthropic_debug_enabled() -> bool:
     """检查是否启用 Anthropic 调试模式"""
-    return str(os.getenv("ANTHROPIC_DEBUG", "true")).strip().lower() in _DEBUG_TRUE
+    return str(os.getenv("ANTHROPIC_DEBUG", "false")).strip().lower() in _DEBUG_TRUE
 
 
 def _cached_content_token_count(usage_metadata: Any) -> int:
@@ -406,14 +406,20 @@ def convert_tools(anthropic_tools: Optional[List[Dict[str, Any]]]) -> Optional[L
 # ============================================================================
 
 def _extract_tool_result_output(content: Any) -> str:
-    """从 tool_result.content 中提取输出字符串"""
+    """从 tool_result.content 中提取输出字符串（拼接全部内容块）"""
     if isinstance(content, list):
         if not content:
             return ""
-        first = content[0]
-        if isinstance(first, dict) and first.get("type") == "text":
-            return str(first.get("text", ""))
-        return str(first)
+        chunks: List[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    chunks.append(str(item.get("text", "")))
+                else:
+                    chunks.append(json.dumps(item, ensure_ascii=False))
+            elif item is not None:
+                chunks.append(str(item))
+        return "\n".join(chunks)
     if content is None:
         return ""
     return str(content)
@@ -547,45 +553,62 @@ def convert_messages_to_contents(
 
 def reorganize_tool_messages(contents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    重新组织消息，满足 tool_use/tool_result 约束。
+    重新组织消息，满足 tool_use/tool_result 配对约束：
+    - 保留并行 tool_use（同一 model turn 的多个 functionCall 合并为一条，对应多个 functionResponse 合并为紧随其后的 user turn）
+    - 不丢弃无匹配 functionCall 的 functionResponse（原位保留）
     """
     tool_results: Dict[str, Dict[str, Any]] = {}
+    paired_ids: set[str] = set()
 
     for msg in contents:
         for part in msg.get("parts", []) or []:
             if isinstance(part, dict) and "functionResponse" in part:
                 tool_id = (part.get("functionResponse") or {}).get("id")
-                if tool_id:
+                if tool_id is not None and str(tool_id) != "":
                     tool_results[str(tool_id)] = part
 
-    flattened: List[Dict[str, Any]] = []
+    new_contents: List[Dict[str, Any]] = []
+    consumed_result_ids: set[str] = set()
+
     for msg in contents:
         role = msg.get("role")
-        for part in msg.get("parts", []) or []:
-            flattened.append({"role": role, "parts": [part]})
-
-    new_contents: List[Dict[str, Any]] = []
-    i = 0
-    while i < len(flattened):
-        msg = flattened[i]
-        part = msg["parts"][0]
-
-        if isinstance(part, dict) and "functionResponse" in part:
-            i += 1
-            continue
-
-        if isinstance(part, dict) and "functionCall" in part:
-            tool_id = (part.get("functionCall") or {}).get("id")
-            new_contents.append({"role": "model", "parts": [part]})
-
-            if tool_id is not None and str(tool_id) in tool_results:
-                new_contents.append({"role": "user", "parts": [tool_results[str(tool_id)]]})
-
-            i += 1
-            continue
-
-        new_contents.append(msg)
-        i += 1
+        parts = msg.get("parts", []) or []
+        if role == "model":
+            call_parts = []
+            other_parts = []
+            for part in parts:
+                if isinstance(part, dict) and "functionCall" in part:
+                    call_parts.append(part)
+                else:
+                    other_parts.append(part)
+            if other_parts:
+                new_contents.append({"role": "model", "parts": other_parts})
+            if call_parts:
+                new_contents.append({"role": "model", "parts": call_parts})
+                matched_responses = []
+                for cp in call_parts:
+                    tool_id = (cp.get("functionCall") or {}).get("id")
+                    if tool_id is not None and str(tool_id) in tool_results:
+                        tid = str(tool_id)
+                        matched_responses.append(tool_results[tid])
+                        consumed_result_ids.add(tid)
+                        paired_ids.add(tid)
+                if matched_responses:
+                    new_contents.append({"role": "user", "parts": matched_responses})
+        else:
+            kept_parts = []
+            for part in parts:
+                if isinstance(part, dict) and "functionResponse" in part:
+                    tool_id = (part.get("functionResponse") or {}).get("id")
+                    tid = str(tool_id) if tool_id is not None else ""
+                    if tid and (tid in consumed_result_ids or tid in tool_results and any(
+                        isinstance(p, dict) and "functionCall" in p and str((p.get("functionCall") or {}).get("id")) == tid
+                        for m in contents for p in (m.get("parts") or [])
+                    )):
+                        continue
+                kept_parts.append(part)
+            if kept_parts:
+                new_contents.append({"role": role, "parts": kept_parts})
 
     return new_contents
 
@@ -824,9 +847,13 @@ def gemini_to_anthropic_response(
     else:
         response_data = gemini_response
 
-    # 提取候选结果
-    candidate = response_data.get("candidates", [{}])[0] or {}
-    parts = candidate.get("content", {}).get("parts", []) or []
+    if not isinstance(response_data, dict):
+        response_data = {}
+
+    # 提取候选结果（防空列表 IndexError）
+    candidates = response_data.get("candidates")
+    candidate = (candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {})
+    parts = ((candidate.get("content") or {}).get("parts") or [])
 
     # 获取 usage metadata
     usage_metadata = {}
@@ -850,14 +877,14 @@ def gemini_to_anthropic_response(
             thinking_text = part.get("text", "")
             if thinking_text is None:
                 thinking_text = ""
-            
+
             block: Dict[str, Any] = {"type": "thinking", "thinking": str(thinking_text)}
-            
-            # 如果有 thoughtsignature 则添加
+
+            # Anthropic 规范字段名为 signature
             thoughtsignature = part.get("thoughtSignature")
             if thoughtsignature:
-                block["thoughtSignature"] = thoughtsignature
-            
+                block["signature"] = thoughtsignature
+
             content.append(block)
             continue
 
@@ -1005,178 +1032,201 @@ async def gemini_stream_to_anthropic_stream(
             # 检查是否是 Response 对象（错误情况）
             if isinstance(chunk, Response):
                 log.warning(f"[GEMINI_TO_ANTHROPIC] 收到 Response 对象，状态码: {chunk.status_code}，直接转发错误")
-                # 直接转发错误响应内容，不做格式转换
-                error_content = chunk.body if isinstance(chunk.body, bytes) else chunk.body.encode('utf-8')
+                error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or "").encode('utf-8')
                 yield error_content
                 return
 
-            # finishReason 之后的残余块只消费不转换：
-            # 提前 break 会沿生成器链下发 GeneratorExit，导致底层
-            # stream_request 的成功日志记录代码永远不执行（issue #438）
-            if stream_finished:
+            if not chunk:
                 continue
 
-            # 解析 Gemini 流式块
-            if not chunk or not chunk.startswith(b"data: "):
-                continue
+            # 兼容多行 SSE chunk 与 "data:" 后无空格
+            chunk_bytes = chunk.encode('utf-8') if isinstance(chunk, str) else chunk
+            for line in chunk_bytes.splitlines():
+                stripped_line = line.strip()
+                if not stripped_line or not stripped_line.startswith(b"data:"):
+                    continue
 
-            raw = chunk[6:].strip()
-            if raw == b"[DONE]":
-                # 同 finishReason：不 break，改为消费剩余块直到流自然结束，
-                # 避免向底层 stream_request 下发 GeneratorExit 导致日志丢失
-                stream_finished = True
-                continue
+                raw = stripped_line[5:].strip()
+                if raw == b"[DONE]":
+                    # 不 break：继续消费剩余块直到流自然结束，避免 GeneratorExit 丢失日志
+                    stream_finished = True
+                    continue
 
-            try:
-                data = json.loads(raw.decode('utf-8', errors='ignore'))
-            except Exception as e:
-                log.warning(f"[GEMINI_TO_ANTHROPIC] JSON parse error: {e}")
-                continue
+                try:
+                    data = json.loads(raw.decode('utf-8', errors='ignore'))
+                except Exception as e:
+                    log.warning(f"[GEMINI_TO_ANTHROPIC] JSON parse error: {e}")
+                    continue
 
-            # 处理 Antigravity 的 response 包装格式
-            if "response" in data:
-                response = data["response"]
-            else:
-                response = data
+                if not isinstance(data, dict):
+                    continue
 
-            candidate = (response.get("candidates", []) or [{}])[0] or {}
-            parts = (candidate.get("content", {}) or {}).get("parts", []) or []
-
-            # 更新 usage metadata
-            if "usageMetadata" in response:
-                usage = response["usageMetadata"]
-                if isinstance(usage, dict):
-                    if "promptTokenCount" in usage:
-                        prompt_tokens_total = int(usage.get("promptTokenCount", 0) or 0)
-                        input_tokens = max(prompt_tokens_total - cached_input_tokens, 0)
-                    if "candidatesTokenCount" in usage:
-                        output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
-                    if "thoughtsTokenCount" in usage:
-                        reasoning_tokens = int(usage.get("thoughtsTokenCount", 0) or 0)
-                    if "cachedContentTokenCount" in usage:
-                        cached_input_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
-                        input_tokens = max(
-                            int(usage.get("promptTokenCount", 0) or 0) - cached_input_tokens,
-                            0,
-                        )
-
-            # 发送 message_start（仅一次）
-            if not message_start_sent:
-                message_start_sent = True
-                yield _sse_event(
-                    "message_start",
-                    {
-                        "type": "message_start",
-                        "message": {
-                            "id": message_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": model,
-                            "content": [],
-                            "stop_reason": None,
-                            "stop_sequence": None,
-                            "usage": _usage_payload(),
+                # 流内错误事件透传为 Anthropic error SSE，禁止伪造 end_turn + message_stop
+                if "error" in data and "candidates" not in data and "response" not in data:
+                    err_obj = data["error"]
+                    err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    close_evt = _close_block()
+                    if close_evt:
+                        yield close_evt
+                    yield _sse_event(
+                        "error",
+                        {
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": str(err_msg),
+                            },
                         },
-                    },
+                    )
+                    return
+
+                # 处理 Antigravity 的 response 包装格式
+                if "response" in data and isinstance(data["response"], dict):
+                    response = data["response"]
+                else:
+                    response = data
+
+                # 先更新 usageMetadata（即使在 finishReason 之后到达）
+                if "usageMetadata" in response:
+                    usage = response["usageMetadata"]
+                    if isinstance(usage, dict):
+                        if "cachedContentTokenCount" in usage:
+                            cached_input_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+                        if "promptTokenCount" in usage:
+                            prompt_tokens_total = int(usage.get("promptTokenCount", 0) or 0)
+                            input_tokens = max(prompt_tokens_total - cached_input_tokens, 0)
+                        if "candidatesTokenCount" in usage:
+                            output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+                        if "thoughtsTokenCount" in usage:
+                            reasoning_tokens = int(usage.get("thoughtsTokenCount", 0) or 0)
+
+                # finishReason 之后的残余内容块不再转换为内容事件
+                if stream_finished:
+                    continue
+
+                candidates = response.get("candidates")
+                candidate = (
+                    candidates[0]
+                    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict)
+                    else {}
                 )
+                parts = ((candidate.get("content") or {}).get("parts") or [])
 
-            # 处理各种 parts
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-
-                # 处理 thinking 块
-                if part.get("thought") is True:
-                    if is_skip_thought_signature_placeholder(part):
-                        continue
-                    thinking_text = part.get("text", "")
-                    thoughtsignature = part.get("thoughtSignature")
-                    
-                    # 检查是否需要关闭上一个块并开启新的 thinking 块
-                    if current_block_type != "thinking":
-                        close_evt = _close_block()
-                        if close_evt:
-                            yield close_evt
-
-                        current_block_index += 1
-                        current_block_type = "thinking"
-                        current_thinking_signature = thoughtsignature
-
-                        block: Dict[str, Any] = {"type": "thinking", "thinking": ""}
-                        if thoughtsignature:
-                            block["thoughtSignature"] = thoughtsignature
-                        yield _sse_event(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": current_block_index,
-                                "content_block": block,
+                # 发送 message_start（仅一次）
+                if not message_start_sent:
+                    message_start_sent = True
+                    yield _sse_event(
+                        "message_start",
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": message_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "model": model,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": _usage_payload(),
                             },
-                        )
-                    elif thoughtsignature and thoughtsignature != current_thinking_signature:
-                        # 签名变化，需要开启新的 thinking 块
-                        close_evt = _close_block()
-                        if close_evt:
-                            yield close_evt
-                        
-                        current_block_index += 1
-                        current_block_type = "thinking"
-                        current_thinking_signature = thoughtsignature
-                        
-                        block_new: Dict[str, Any] = {"type": "thinking", "thinking": ""}
-                        if thoughtsignature:
-                            block_new["thoughtSignature"] = thoughtsignature
-                        
-                        yield _sse_event(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": current_block_index,
-                                "content_block": block_new,
-                            },
-                        )
+                        },
+                    )
 
-                    # 发送 thinking 文本增量
-                    if thinking_text:
-                        yield _sse_event(
-                            "content_block_delta",
-                            {
-                                "type": "content_block_delta",
-                                "index": current_block_index,
-                                "delta": {"type": "thinking_delta", "thinking": thinking_text},
-                            },
-                        )
-                    continue
-
-                # 处理文本块
-                if "text" in part:
-                    if (
-                        is_skip_thought_signature_placeholder(part)
-                        or is_internal_placeholder_text(part.get("text"))
-                    ):
-                        continue
-                    text = part.get("text", "")
-                    if isinstance(text, str) and not text.strip():
+                # 处理各种 parts
+                for part in parts:
+                    if not isinstance(part, dict):
                         continue
 
-                    if current_block_type != "text":
-                        close_evt = _close_block()
-                        if close_evt:
-                            yield close_evt
+                    # 处理 thinking 块
+                    if part.get("thought") is True:
+                        if is_skip_thought_signature_placeholder(part):
+                            continue
+                        thinking_text = part.get("text", "")
+                        if thinking_text is None:
+                            thinking_text = ""
+                        thoughtsignature = part.get("thoughtSignature")
 
-                        current_block_index += 1
-                        current_block_type = "text"
+                        if current_block_type != "thinking":
+                            close_evt = _close_block()
+                            if close_evt:
+                                yield close_evt
 
-                        yield _sse_event(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": current_block_index,
-                                "content_block": {"type": "text", "text": ""},
-                            },
-                        )
+                            current_block_index += 1
+                            current_block_type = "thinking"
+                            current_thinking_signature = thoughtsignature
 
-                    if text:
+                            block: Dict[str, Any] = {"type": "thinking", "thinking": ""}
+                            if thoughtsignature:
+                                block["signature"] = thoughtsignature
+                            yield _sse_event(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": current_block_index,
+                                    "content_block": block,
+                                },
+                            )
+                        elif thoughtsignature and thoughtsignature != current_thinking_signature:
+                            close_evt = _close_block()
+                            if close_evt:
+                                yield close_evt
+
+                            current_block_index += 1
+                            current_block_type = "thinking"
+                            current_thinking_signature = thoughtsignature
+
+                            block_new: Dict[str, Any] = {"type": "thinking", "thinking": ""}
+                            if thoughtsignature:
+                                block_new["signature"] = thoughtsignature
+
+                            yield _sse_event(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": current_block_index,
+                                    "content_block": block_new,
+                                },
+                            )
+
+                        if thinking_text:
+                            yield _sse_event(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": current_block_index,
+                                    "delta": {"type": "thinking_delta", "thinking": thinking_text},
+                                },
+                            )
+                        continue
+
+                    # 处理文本块（保留纯空格/换行增量）
+                    if "text" in part:
+                        text = part.get("text")
+                        if (
+                            not isinstance(text, str)
+                            or not text
+                            or is_skip_thought_signature_placeholder(part)
+                            or is_internal_placeholder_text(text)
+                        ):
+                            continue
+
+                        if current_block_type != "text":
+                            close_evt = _close_block()
+                            if close_evt:
+                                yield close_evt
+
+                            current_block_index += 1
+                            current_block_type = "text"
+
+                            yield _sse_event(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": current_block_index,
+                                    "content_block": {"type": "text", "text": ""},
+                                },
+                            )
+
                         yield _sse_event(
                             "content_block_delta",
                             {
@@ -1185,71 +1235,87 @@ async def gemini_stream_to_anthropic_stream(
                                 "delta": {"type": "text_delta", "text": text},
                             },
                         )
-                    continue
+                        continue
 
-                # 处理工具调用
-                if "functionCall" in part:
-                    close_evt = _close_block()
-                    if close_evt:
-                        yield close_evt
+                    # 处理工具调用
+                    if "functionCall" in part:
+                        close_evt = _close_block()
+                        if close_evt:
+                            yield close_evt
 
-                    has_tool_use = True
-                    fc = part.get("functionCall", {}) or {}
-                    original_id = fc.get("id") or f"toolu_{uuid.uuid4().hex}"
-                    tool_id = original_id
-                    tool_name = fc.get("name") or ""
-                    tool_args = _remove_nulls_for_tool_input(fc.get("args", {}) or {})
+                        has_tool_use = True
+                        fc = part.get("functionCall", {}) or {}
+                        original_id = fc.get("id") or f"toolu_{uuid.uuid4().hex}"
+                        tool_id = original_id
+                        tool_name = fc.get("name") or ""
+                        tool_args = _remove_nulls_for_tool_input(fc.get("args", {}) or {})
 
-                    if _anthropic_debug_enabled():
-                        log.info(
-                            f"[ANTHROPIC][tool_use] 处理工具调用: name={tool_name}, "
-                            f"id={tool_id}"
+                        if _anthropic_debug_enabled():
+                            log.info(
+                                f"[ANTHROPIC][tool_use] 处理工具调用: name={tool_name}, "
+                                f"id={tool_id}"
+                            )
+
+                        current_block_index += 1
+
+                        yield _sse_event(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": current_block_index,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": tool_id,
+                                    "name": tool_name,
+                                    "input": {},
+                                },
+                            },
                         )
 
-                    current_block_index += 1
-                    # 注意：工具调用不设置 current_block_type，因为它是独立完整的块
-
-                    yield _sse_event(
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tool_id,
-                                "name": tool_name,
-                                "input": {},
+                        input_json = json.dumps(tool_args, ensure_ascii=False, separators=(",", ":"))
+                        yield _sse_event(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": current_block_index,
+                                "delta": {"type": "input_json_delta", "partial_json": input_json},
                             },
-                        },
-                    )
+                        )
 
-                    input_json = json.dumps(tool_args, ensure_ascii=False, separators=(",", ":"))
-                    yield _sse_event(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": current_block_index,
-                            "delta": {"type": "input_json_delta", "partial_json": input_json},
-                        },
-                    )
+                        yield _sse_event(
+                            "content_block_stop",
+                            {"type": "content_block_stop", "index": current_block_index},
+                        )
 
-                    yield _sse_event(
-                        "content_block_stop",
-                        {"type": "content_block_stop", "index": current_block_index},
-                    )
-                    # 工具调用块已完全关闭，current_block_type 保持为 None
-                    
-                    if _anthropic_debug_enabled():
-                        log.info(f"[ANTHROPIC][tool_use] 工具调用块已关闭: index={current_block_index}")
-                    
-                    continue
+                        if _anthropic_debug_enabled():
+                            log.info(f"[ANTHROPIC][tool_use] 工具调用块已关闭: index={current_block_index}")
 
-            # 检查是否结束
-            if candidate.get("finishReason"):
-                finish_reason = candidate.get("finishReason")
-                # 不 break：继续消费上游残余块（如 [DONE]），保证底层
-                # stream_request 走正常收尾路径记录请求日志（issue #438）
-                stream_finished = True
+                        continue
+
+                # 检查是否结束
+                if candidate.get("finishReason"):
+                    finish_reason = candidate.get("finishReason")
+                    stream_finished = True
+
+        # 空流兜底：确保先发出 message_start，保证 Anthropic SSE 状态机合法
+        if not message_start_sent:
+            message_start_sent = True
+            yield _sse_event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": message_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": _usage_payload(),
+                    },
+                },
+            )
 
         # 关闭最后的内容块
         close_evt = _close_block()
@@ -1257,14 +1323,11 @@ async def gemini_stream_to_anthropic_stream(
             yield close_evt
 
         # 确定停止原因
-        # 只有在正常停止（STOP）且有工具调用时才设为 tool_use
-        # 避免在 SAFETY、MAX_TOKENS 等情况下仍然返回 tool_use 导致循环
         if has_tool_use and finish_reason == "STOP":
             stop_reason = "tool_use"
         elif finish_reason == "MAX_TOKENS":
             stop_reason = "max_tokens"
         else:
-            # 其他情况（SAFETY、RECITATION 等）默认为 end_turn
             stop_reason = "end_turn"
 
         if _anthropic_debug_enabled():

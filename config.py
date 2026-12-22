@@ -6,6 +6,7 @@ Centralizes all configuration to avoid duplication across modules.
 - 修改配置时调用 reload_config() 重新从数据库加载
 """
 
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -16,10 +17,19 @@ import secrets
 from typing import Any, Optional
 
 from log import log
+from src.storage.database import get_database
+from src.upstream_errors import (
+    DEFAULT_ANTIGRAVITY_API_URL,
+    DEFAULT_GOOGLEAPIS_PROXY_URL,
+    DEFAULT_OAUTH_PROXY_URL,
+    is_locked_sandbox_url,
+    normalize_base_url,
+)
 
 # 全局配置缓存
 _config_cache: dict[str, Any] = {}
 _config_initialized = False
+_config_init_lock = asyncio.Lock()
 
 # Client Configuration
 
@@ -35,6 +45,7 @@ ENV_MAPPINGS = {
     "OAUTH_PROXY_URL": "oauth_proxy_url",
     "GOOGLEAPIS_PROXY_URL": "googleapis_proxy_url",
     "ANTIGRAVITY_API_URL": "antigravity_api_url",
+    "ANTIGRAVITY_TEST_MODEL": "antigravity_test_model",
     "AUTO_BAN": "auto_ban_enabled",
     "AUTO_BAN_ERROR_CODES": "auto_ban_error_codes",
     "RETRY_429_MAX_RETRIES": "retry_429_max_retries",
@@ -62,39 +73,39 @@ ENV_MAPPINGS = {
 # ====================== 配置系统 ======================
 
 async def init_config():
-    """初始化配置缓存（启动时调用一次）"""
+    """初始化配置缓存（启动时调用一次，失败允许后续重试）"""
     global _config_cache, _config_initialized
 
     if _config_initialized:
         return
 
-    try:
-        from src.storage.database import get_database
-        database = await get_database()
-        _config_cache = await database.get_all_config()
-        _config_initialized = True
-    except Exception:
-        # 初始化失败时使用空缓存
-        _config_cache = {}
-        _config_initialized = True
+    async with _config_init_lock:
+        if _config_initialized:
+            return
+        try:
+            database = await get_database()
+            _config_cache = await database.get_all_config()
+            _config_initialized = True
+        except Exception as e:
+            log.warning(f"初始化配置缓存失败，将暂用默认值并在下次请求时重试: {e}")
 
 
 async def reload_config():
     """重新加载配置（修改配置后调用）"""
     global _config_cache, _config_initialized
 
-    try:
-        from src.storage.database import get_database
-        database = await get_database()
+    async with _config_init_lock:
+        try:
+            database = await get_database()
 
-        # 重新加载数据库配置缓存
-        await database.reload_config_cache()
+            # 重新加载数据库配置缓存
+            await database.reload_config_cache()
 
-        # 重新加载配置缓存
-        _config_cache = await database.get_all_config()
-        _config_initialized = True
-    except Exception:
-        pass
+            # 重新加载配置缓存
+            _config_cache = await database.get_all_config()
+            _config_initialized = True
+        except Exception as e:
+            log.warning(f"重新加载配置缓存失败: {e}")
 
 
 def _get_cached_config(key: str, default: Any = None) -> Any:
@@ -109,8 +120,12 @@ async def get_config_value(key: str, default: Any = None, env_var: Optional[str]
         await init_config()
 
     # Priority 1: Environment variable
-    if env_var and os.getenv(env_var):
-        return os.getenv(env_var)
+    if env_var:
+        env_raw = os.getenv(env_var)
+        if env_raw is not None:
+            env_stripped = env_raw.strip()
+            if env_stripped:
+                return env_stripped
 
     # Priority 2: Memory cache
     value = _get_cached_config(key)
@@ -150,25 +165,58 @@ async def get_auto_ban_enabled() -> bool:
     return bool(await get_config_value("auto_ban_enabled", False))
 
 
+def _parse_int_code_list(raw: Any, default: list[int]) -> list[int]:
+    """将列表、JSON 数组字符串或逗号分隔字符串解析为去重有序的 HTTP 状态码列表。"""
+    candidates: list[Any] = []
+    if isinstance(raw, list):
+        candidates = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return list(default)
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    candidates = parsed
+                else:
+                    return list(default)
+            except (json.JSONDecodeError, ValueError):
+                return list(default)
+        else:
+            candidates = [part.strip() for part in text.split(",") if part.strip()]
+    else:
+        return list(default)
+
+    result: list[int] = []
+    for item in candidates:
+        if isinstance(item, bool):
+            continue
+        try:
+            code = int(item)
+        except (ValueError, TypeError):
+            continue
+        if 100 <= code <= 599 and code not in result:
+            result.append(code)
+    return result if result else list(default)
+
+
 async def get_auto_ban_error_codes() -> list:
     """
     Get auto ban error codes.
 
     Environment variable: AUTO_BAN_ERROR_CODES (comma-separated, e.g., "400,403")
     Database config key: auto_ban_error_codes
-    Default: [400, 403]
+    Default: [403]
     """
     env_value = os.getenv("AUTO_BAN_ERROR_CODES")
-    if env_value:
-        try:
-            return [int(code.strip()) for code in env_value.split(",") if code.strip()]
-        except ValueError:
-            pass
+    if env_value and env_value.strip():
+        return _parse_int_code_list(env_value, AUTO_BAN_ERROR_CODES)
 
     codes = await get_config_value("auto_ban_error_codes")
-    if codes and isinstance(codes, list):
-        return codes
-    return AUTO_BAN_ERROR_CODES
+    if codes is not None:
+        return _parse_int_code_list(codes, AUTO_BAN_ERROR_CODES)
+    return list(AUTO_BAN_ERROR_CODES)
 
 
 async def get_retry_429_max_retries() -> int:
@@ -324,14 +372,14 @@ async def verify_panel_password(candidate: str) -> bool:
     """
     校验面板密码（统一入口，常量时间比较）。
 
-    存储值为哈希串时走 PBKDF2 校验；否则（旧数据或环境变量明文）
-    用 compare_digest 直接比对。空密码恒拒绝。
+    存储值为哈希串时走 PBKDF2 校验（线程池执行，避免阻塞事件循环）；
+    否则（旧数据或环境变量明文）用 compare_digest 直接比对。空密码恒拒绝。
     """
     if not candidate:
         return False
     stored = str(await get_config_value("panel_password", "pwd", "PANEL_PASSWORD"))
     if stored.startswith(_PANEL_PASSWORD_HASH_PREFIX):
-        return _verify_panel_password_hash(stored, candidate)
+        return await asyncio.to_thread(_verify_panel_password_hash, stored, candidate)
     return secrets.compare_digest(
         candidate.encode("utf-8"), stored.encode("utf-8")
     )
@@ -675,20 +723,22 @@ def compile_model_rewrite_rules(rules: list):
     Returns:
         (compiled, invalid)——invalid 为编译失败的原始规则。
     """
-    fingerprint = tuple(tuple(r) for r in rules)
+    safe_rules = [
+        (str(r[0]), str(r[1]))
+        for r in rules
+        if isinstance(r, (list, tuple)) and len(r) == 2
+    ]
+    fingerprint = tuple(safe_rules)
     if _model_rewrite_cache["fingerprint"] == fingerprint:
         return _model_rewrite_cache["result"]
 
     compiled = []
     invalid = []
-    for rule in rules:
-        if not (isinstance(rule, (list, tuple)) and len(rule) == 2):
-            continue
-        pattern, replacement = rule[0], rule[1]
+    for pattern, replacement in safe_rules:
         try:
-            compiled.append((re.compile(str(pattern)), str(replacement)))
+            compiled.append((re.compile(pattern), replacement))
         except re.error:
-            invalid.append(rule)
+            invalid.append([pattern, replacement])
 
     result = (compiled, invalid)
     _model_rewrite_cache["fingerprint"] = fingerprint
@@ -767,15 +817,12 @@ async def get_request_log_error_codes() -> list:
     Default: [400]
     """
     env_value = os.getenv("REQUEST_LOG_ERROR_CODES")
-    if env_value:
-        try:
-            return [int(code.strip()) for code in env_value.split(",") if code.strip()]
-        except ValueError:
-            pass
+    if env_value and env_value.strip():
+        return _parse_int_code_list(env_value, [400])
 
     codes = await get_config_value("request_log_error_codes")
-    if codes and isinstance(codes, list):
-        return codes
+    if codes is not None:
+        return _parse_int_code_list(codes, [400])
     return [400]
 
 
@@ -804,6 +851,17 @@ async def get_credential_select_mode() -> str:
     return value
 
 
+async def _get_normalized_endpoint(key: str, default: str, env_var: str, label: str) -> str:
+    raw = await get_config_value(key, default, env_var)
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    try:
+        return normalize_base_url(raw, field_name=label)
+    except ValueError as err:
+        log.warning(f"{err}（当前值: {raw!r}），已回落为默认值 {default}")
+        return default
+
+
 async def get_oauth_proxy_url() -> str:
     """
     Get OAuth proxy URL setting.
@@ -814,10 +872,8 @@ async def get_oauth_proxy_url() -> str:
     Database config key: oauth_proxy_url
     Default: https://oauth2.googleapis.com
     """
-    return str(
-        await get_config_value(
-            "oauth_proxy_url", "https://oauth2.googleapis.com", "OAUTH_PROXY_URL"
-        )
+    return await _get_normalized_endpoint(
+        "oauth_proxy_url", DEFAULT_OAUTH_PROXY_URL, "OAUTH_PROXY_URL", "OAuth 端点 URL"
     )
 
 
@@ -831,11 +887,12 @@ async def get_googleapis_proxy_url() -> str:
     Database config key: googleapis_proxy_url
     Default: https://www.googleapis.com
     """
-    return str(
-        await get_config_value(
-            "googleapis_proxy_url", "https://www.googleapis.com", "GOOGLEAPIS_PROXY_URL"
-        )
+    return await _get_normalized_endpoint(
+        "googleapis_proxy_url", DEFAULT_GOOGLEAPIS_PROXY_URL, "GOOGLEAPIS_PROXY_URL", "Google APIs 端点 URL"
     )
+
+
+_warned_sandbox_urls: set[str] = set()
 
 
 async def get_antigravity_api_url() -> str:
@@ -848,10 +905,24 @@ async def get_antigravity_api_url() -> str:
     Database config key: antigravity_api_url
     Default: https://daily-cloudcode-pa.googleapis.com
     """
-    return str(
-        await get_config_value(
-            "antigravity_api_url",
-            "https://daily-cloudcode-pa.googleapis.com",
-            "ANTIGRAVITY_API_URL",
-        )
+    url = await _get_normalized_endpoint(
+        "antigravity_api_url",
+        DEFAULT_ANTIGRAVITY_API_URL,
+        "ANTIGRAVITY_API_URL",
+        "Antigravity API Endpoint",
     )
+    if is_locked_sandbox_url(url) and url not in _warned_sandbox_urls:
+        _warned_sandbox_urls.add(url)
+        log.warning(
+            f"检测到 Antigravity API Endpoint 仍指向已被 Google 锁定的内部 sandbox 端点 ({url})，"
+            f"将导致 ÜberProxy HTTP 403 Error Code 69；请将环境变量 ANTIGRAVITY_API_URL 或面板配置改为 "
+            f"{DEFAULT_ANTIGRAVITY_API_URL}"
+        )
+    return url
+
+
+async def get_antigravity_test_model() -> str:
+    """获取凭证测试使用的模型名（留空时回退默认）。"""
+    raw = await get_config_value("antigravity_test_model", "gemini-2.5-flash-lite", "ANTIGRAVITY_TEST_MODEL")
+    cleaned = str(raw).strip() if raw is not None else ""
+    return cleaned or "gemini-2.5-flash-lite"
