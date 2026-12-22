@@ -22,11 +22,16 @@ security = HTTPBearer()
 # Antigravity CLI 客户端版本常量（与官方自动更新清单同步；2026-12-22 最新为 1.6.2）
 _DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.6.2"
 
-# 已确认与版本号严格成对的官方构建 CL 表。
+# 已确认与版本号严格成对的官方构建 CL 表（均为 linux-x64 官方发布包静态逆向所得）。
 # 发布清单不包含 cl 字段：绝不将新版版本号与旧版 cl 混搭发送；
 # 如需为自定义版本指定匹配 cl，可通过环境变量 ANTIGRAVITY_CLI_BUILD_CL 配置。
+#
+# cl 的提取方法（以 1.6.2 为例）：官方二进制中 codeassistclient.userAgent 读取一个
+# 全局字符串（rodata 中的 "1050352594"，长度 10），经 strconv.Atoi 后以 "cl=%d"
+# 格式拼入 UA；该值与发布包路径中的构建号 1.6.2-5702762789470208 对应同一次构建。
 _KNOWN_CLI_BUILD_CLS: Dict[str, str] = {
     "1.5.16": "1028571191",
+    "1.6.2": "1050352594",
 }
 
 # 版本来源：官方 CLI 发布清单（与 antigravity.google/cli/install.sh 同源）。
@@ -98,6 +103,18 @@ def get_antigravity_user_agent(purpose: Optional[str] = None) -> str:
         antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>;
         [cl=<matching_cl>; ]auth_method=oauth-personal[; purpose=<purpose>])
 
+    官方 1.6.2 的 codeassistclient.userAgent 以 "; " 连接全部字段，完整顺序为：
+    aidev_client → os_type → arch → [cl] → [auth_method] → [datacollection_opt_in=false]
+    → [telemetry_force_disabled=true] → [IDE/插件标识] → [host_path] → [proxy_client]
+    → [purpose]。其中方括号字段仅在对应条件成立时出现：本代理走个人 OAuth，
+    固定携带 auth_method=oauth-personal；不接入 ClearCut 遥测，因此不发送
+    datacollection_opt_in / telemetry_force_disabled；host_path / proxy_client
+    属 IDE 与远程控制场景，CLI 直连时不出现。其中 IDE/插件标识的来源已核对：
+    取自请求上下文中的 YetiClientInfo（App/Version 两个字段），仅在 IDE 插件或
+    ACP 客户端接入时存在；官方 CLI 直连请求不携带，因此本代理也不拼接。
+    os_type / arch 为官方二进制的编译期常量（Go 的 runtime.GOOS / GOARCH），
+    windows-amd64 构建的取值即 windows / amd64。
+
     当发布清单升级到尚未录入匹配 cl 的新版本且未设置 ANTIGRAVITY_CLI_BUILD_CL 时，
     会自动省略 cl 字段，避免出现新版版本号搭配旧版 cl 的不一致问题。
     """
@@ -150,8 +167,9 @@ _refresh_cli_version_in_background()
 
 # Antigravity OAuth Configuration
 # 从环境变量读取（.env 会被自动加载），环境变量优先。
-# 默认值为官方 CLI v1.5.18 (linux-x64) 所用的 Google OAuth client 凭据，
-# 2026-11-27 从官方二进制提取，已经 Google token 端点与端到端授权验证。
+# 默认值为官方 CLI (linux-x64) 所用的 Google OAuth client 凭据，
+# 2026-11-27 从官方 v1.5.18 二进制提取，已经 Google token 端点与端到端授权验证；
+# 2026-12-22 核对官方 v1.6.2 二进制：client_id 与 client_secret 均未变更，继续沿用。
 # 该凭据随官方 CLI 公开分发，属公开常量而非机密。
 ANTIGRAVITY_CLIENT_ID = os.getenv(
     "ANTIGRAVITY_CLIENT_ID",

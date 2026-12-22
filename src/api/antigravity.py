@@ -179,16 +179,21 @@ def build_antigravity_headers(
     access_token: str,
     extra_headers: Optional[Dict[str, str]] = None,
     purpose: Optional[str] = None,
-    streaming: bool = False,
 ) -> Dict[str, str]:
     """构建 Antigravity CLI API 请求头。
 
-    头部集合对齐官方 CLI v1.5.16 逆向证据（rodata 字符串 + proto 描述符）：
+    头部集合对齐官方 CLI v1.6.2 逆向证据（静态反汇编 codeassistclient 包）：
     User-Agent / Authorization / Content-Type / Accept-Encoding(gzip)。
+    依据：(*CodeAssistClient).setHeaders 仅显式设置 User-Agent 与
+    Content-Type: application/json（仅 POST）；Authorization: Bearer 由
+    (*oauthTransport).RoundTrip 注入；Accept-Encoding: gzip 是 Go 标准库
+    传输层的默认行为。
 
-    streaming=True 时补发 Accept 头（官方二进制在 SSE 流腿携带
-    "application/json, text/event-stream"，见 rodata 证据串）；
-    非流式请求官方不发送 Accept。
+    流式与非流式请求均不发送 Accept 头：官方 AI Code 的 SSE 流腿
+    (openAICodeSSEStreamLeg) 只复用 setHeaders 并追加 ?alt=sse 查询参数；
+    二进制中的 "application/json, text/event-stream" 字符串仅被 MCP
+    客户端代码引用，与模型请求无关（此前按 rodata 字符串推断为 SSE 流腿
+    携带，属于误判，已移除）。
 
     说明：requestId 与 requestType 是 v1internal 载荷内的 proto 字段而非
     HTTP 头，官方客户端不在头部发送它们（此前实现属于指纹偏差，已移除）；
@@ -200,8 +205,6 @@ def build_antigravity_headers(
         "Content-Type": "application/json",
         "Accept-Encoding": "gzip",
     }
-    if streaming:
-        headers["Accept"] = "application/json, text/event-stream"
 
     for key, value in _sanitize_antigravity_headers(extra_headers).items():
         headers.setdefault(key, value)
@@ -212,6 +215,20 @@ def build_antigravity_headers(
 def _is_retryable_status(status_code: int, disable_error_codes: List[int]) -> bool:
     """统一判断是否属于可重试状态码。"""
     return status_code in (429, 500, 503) or status_code in disable_error_codes
+
+
+# 硬配额耗尽且响应未携带可解析重置时间时的回退冷却时长（秒）。
+# 官方 CLI 1.6.x 不再把 NON_RETRYABLE_QUOTA_EXCEEDED / "third-party quota reached"
+# 这类 429 当作瞬时限流重试；代理会切换到其他凭证，但若对耗尽凭证只冷却数秒，
+# 它会被反复选中并持续失败，因此这里拉长冷却，避免无意义的重试风暴。
+_HARD_QUOTA_FALLBACK_COOLDOWN_SECONDS = 3600.0
+
+
+def _fallback_429_cooldown(retry_interval: float, classified: Dict[str, Any]) -> float:
+    """429 且未能解析出配额重置时间时的冷却截止时间（Unix 时间戳）。"""
+    if classified.get("hard_quota"):
+        return time.time() + _HARD_QUOTA_FALLBACK_COOLDOWN_SECONDS
+    return time.time() + max(retry_interval, 5.0)
 
 
 def _cancel_task(task: Optional[asyncio.Task]) -> None:
@@ -413,8 +430,8 @@ async def stream_request(
     api_base_url = (await get_antigravity_api_url()).rstrip("/")
     target_url = f"{api_base_url}/v1internal:streamGenerateContent?alt=sse"
 
-    # 流式请求携带官方 SSE Accept 头（对齐官方 CLI 逆向证据）
-    auth_headers = build_antigravity_headers(access_token, headers, streaming=True)
+    # 流式与非流式使用同一组官方请求头（SSE 由 ?alt=sse 查询参数协商，不依赖 Accept）
+    auth_headers = build_antigravity_headers(access_token, headers)
 
     # 构建 CLI 格式请求体
     inner_request = body.get("request", body)
@@ -533,7 +550,7 @@ async def stream_request(
                                 if cooldown_until is None and classified["retry_after_seconds"] is not None:
                                     cooldown_until = time.time() + classified["retry_after_seconds"]
                                 elif cooldown_until is None and status_code == 429:
-                                    cooldown_until = time.time() + max(retry_interval, 5.0)
+                                    cooldown_until = _fallback_429_cooldown(retry_interval, classified)
 
                             if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:
                                 next_cred_task = asyncio.create_task(
@@ -904,7 +921,7 @@ async def non_stream_request(
                             if cooldown_until is None and classified["retry_after_seconds"] is not None:
                                 cooldown_until = time.time() + classified["retry_after_seconds"]
                             elif cooldown_until is None and status_code == 429:
-                                cooldown_until = time.time() + max(retry_interval, 5.0)
+                                cooldown_until = _fallback_429_cooldown(retry_interval, classified)
 
                         # 并行预热下一个凭证,不阻塞当前处理（仅在重试开启时预热）
                         if next_cred_task is None and attempt < max_retries and retry_config["retry_enabled"]:

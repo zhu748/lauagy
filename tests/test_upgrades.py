@@ -1,4 +1,5 @@
 import json
+import time
 from email.utils import formatdate
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ from fastapi.responses import Response
 
 import config as app_config
 from src import auth, credential_manager, keepalive, token_estimator, upstream_errors, utils
+from src.api import antigravity as ag_api
 from src.converter import anti_truncation, anthropic2gemini, antigravity_fix, openai2gemini
 from src.router import hi_check
 from src.storage import database as db_mod
@@ -76,14 +78,52 @@ class TestUpstreamErrors:
         assert upstream_errors.is_permanent_oauth_error(429, "rate limit exceeded") is False
         assert upstream_errors.is_permanent_oauth_error(503, "server error") is False
 
+    def test_hard_quota_classification(self):
+        # 官方 1.6.x：NON_RETRYABLE_QUOTA_EXCEEDED 属于硬配额耗尽
+        non_retryable = json.dumps(
+            {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED",
+                       "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                    "reason": "NON_RETRYABLE_QUOTA_EXCEEDED"}]}}
+        )
+        r1 = upstream_errors.classify_upstream_error(429, non_retryable, {"content-type": "application/json"})
+        assert r1["category"] == "rate_limited"
+        assert r1["hard_quota"] is True
+        assert r1["allow_auto_ban"] is False
+
+        # 官方 1.6.x：缺少结构化元数据时按消息文本识别 third-party quota reached
+        third_party = json.dumps({"error": {"message": "third-party quota reached"}})
+        r2 = upstream_errors.classify_upstream_error(429, third_party, {"content-type": "application/json"})
+        assert r2["hard_quota"] is True
+
+        # 普通瞬时限流不得被误判为硬配额
+        transient = json.dumps(
+            {"error": {"message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED",
+                       "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                    "retryDelay": "30s"}]}}
+        )
+        r3 = upstream_errors.classify_upstream_error(429, transient, {"content-type": "application/json"})
+        assert r3["hard_quota"] is False
+
 
 class TestUserAgentVersionAndCL:
-    def test_default_latest_version_omits_stale_cl(self, monkeypatch):
+    def test_latest_version_includes_matching_cl(self, monkeypatch):
         monkeypatch.setattr(utils, "ANTIGRAVITY_CLI_VERSION", "1.6.2")
         monkeypatch.setattr(utils, "_ENV_CLI_BUILD_CL", "")
+        monkeypatch.setattr(utils, "ANTIGRAVITY_CLI_OS_TYPE", "windows")
+        monkeypatch.setattr(utils, "ANTIGRAVITY_CLI_ARCH", "amd64")
         ua = utils.get_antigravity_user_agent()
-        assert ua.startswith("antigravity/cli/1.6.2 ")
+        assert ua == (
+            "antigravity/cli/1.6.2 (aidev_client; os_type=windows; arch=amd64; "
+            "cl=1050352594; auth_method=oauth-personal)"
+        )
+
+    def test_unknown_version_omits_stale_cl(self, monkeypatch):
+        monkeypatch.setattr(utils, "ANTIGRAVITY_CLI_VERSION", "9.9.9")
+        monkeypatch.setattr(utils, "_ENV_CLI_BUILD_CL", "")
+        ua = utils.get_antigravity_user_agent()
+        assert ua.startswith("antigravity/cli/9.9.9 ")
         assert "cl=" not in ua
+        assert "auth_method=oauth-personal" in ua
 
     def test_known_version_includes_matching_cl(self, monkeypatch):
         monkeypatch.setattr(utils, "ANTIGRAVITY_CLI_VERSION", "1.5.16")
@@ -98,6 +138,37 @@ class TestUserAgentVersionAndCL:
         ua = utils.get_antigravity_user_agent(purpose="probe")
         assert "cl=1234567890" in ua
         assert "purpose=probe" in ua
+        assert ua.endswith("; purpose=probe)")
+
+
+class TestAntigravityHeaders:
+    def test_headers_match_official_cli_set(self):
+        headers = ag_api.build_antigravity_headers("tok", purpose="antigravity-model-availability-probe")
+        assert set(headers) == {"User-Agent", "Authorization", "Content-Type", "Accept-Encoding"}
+        assert headers["Authorization"] == "Bearer tok"
+        assert headers["Content-Type"] == "application/json"
+        assert headers["Accept-Encoding"] == "gzip"
+        # 官方 1.6.2 的 SSE 流腿不发送 Accept（SSE 由 ?alt=sse 协商）
+        assert "Accept" not in headers
+        assert headers["User-Agent"].endswith("; purpose=antigravity-model-availability-probe)")
+
+    def test_forwarded_extra_headers_are_whitelisted(self):
+        headers = ag_api.build_antigravity_headers(
+            "tok", {"traceparent": "00-abc-def-01", "accept-language": "zh-CN", "X-Custom": "1"}
+        )
+        assert headers["traceparent"] == "00-abc-def-01"
+        assert headers["accept-language"] == "zh-CN"
+        assert "X-Custom" not in headers
+
+    def test_hard_quota_fallback_cooldown_is_longer(self):
+        before = time.time()
+        soft = ag_api._fallback_429_cooldown(1.0, {"hard_quota": False})
+        hard = ag_api._fallback_429_cooldown(1.0, {"hard_quota": True})
+        after = time.time()
+        # 普通瞬时限流：沿用 max(retry_interval, 5s)；硬配额耗尽：至少冷却 1 小时
+        assert before + 5.0 <= soft <= after + 5.0
+        assert before + ag_api._HARD_QUOTA_FALLBACK_COOLDOWN_SECONDS <= hard
+        assert hard - soft >= ag_api._HARD_QUOTA_FALLBACK_COOLDOWN_SECONDS - 5.0
 
 
 class TestConfigAndDatabase:

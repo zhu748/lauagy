@@ -300,6 +300,13 @@ def classify_upstream_error(
 
     if status_code == 429:
         summary = message or f"上游限流 (HTTP 429)"
+        # 官方 CLI 1.6.x 把以下两类 429 判定为硬配额耗尽，不再按瞬时限流重试：
+        # 1) ErrorInfo.reason 为 NON_RETRYABLE_QUOTA_EXCEEDED；
+        # 2) 缺少结构化错误元数据，但消息文本为 "third-party quota reached"。
+        hard_quota = (
+            reason == "NON_RETRYABLE_QUOTA_EXCEEDED"
+            or "third-party quota reached" in message.lower()
+        )
         return {
             "category": "rate_limited",
             "is_html": False,
@@ -307,6 +314,7 @@ def classify_upstream_error(
             "summary": summary[:360],
             "allow_auto_ban": False,
             "retry_after_seconds": retry_after,
+            "hard_quota": hard_quota,
             "stored_body": stored_body,
             "log_body": truncate_error_body(summary if message else body, MAX_LOG_ERROR_LEN),
         }
